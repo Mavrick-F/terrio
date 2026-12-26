@@ -86,6 +86,11 @@ pub(super) trait Source: Send + Sync {
         false
     }
 
+    /// A file up to this long is asked for whole: that takes less time than finding its parts.
+    fn small(&self) -> u64 {
+        1 << 20
+    }
+
     /// Whether these bytes are read without a request.
     fn holds(&self, _range: &Range<u64>) -> bool {
         true
@@ -173,6 +178,16 @@ impl Source for LocalFile {
     }
 }
 
+/// The blocks a remote file is read in, unless the options say otherwise. A file's directory is in
+/// hundreds of small pieces spread over all of it: larger blocks fetch mostly what is between them.
+#[cfg(remote)]
+pub(super) const REMOTE_BLOCK: u64 = 16 << 10;
+
+/// What is needed next is fetched in one request where no more than this is between two pieces: it
+/// takes less time than another request.
+#[cfg(remote)]
+const REMOTE_GAP: u64 = 32 << 10;
+
 /// A remote file, read by range through the block cache of remote files.
 #[cfg(remote)]
 pub(super) struct RemoteFile(pub crate::http::RangeReader);
@@ -201,12 +216,28 @@ impl Source for RemoteFile {
 
     fn prepare(&self, ranges: &[Range<u64>]) -> Result<()> {
         self.0.check_consent()?;
-        let ranges: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end.saturating_sub(r.start))).collect();
-        Ok(self.0.prefetch(&ranges)?)
+        let mut ranges = ranges.to_vec();
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for range in ranges.into_iter().filter(|r| r.start < r.end) {
+            match joined.last_mut() {
+                Some((start, len)) if range.start <= (*start + *len).saturating_add(REMOTE_GAP) => {
+                    *len = (*len).max(range.end - *start);
+                }
+                _ => joined.push((range.start, range.end - range.start)),
+            }
+        }
+        Ok(self.0.prefetch(&joined)?)
     }
 
     fn fetches(&self) -> bool {
         true
+    }
+
+    /// Finding the parts of a longer one took about as long, over 50 ms away: they are fetched in a
+    /// hundred requests and more, a few at once.
+    fn small(&self) -> u64 {
+        8 << 20
     }
 
     fn holds(&self, range: &Range<u64>) -> bool {

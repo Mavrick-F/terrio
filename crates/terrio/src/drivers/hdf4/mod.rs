@@ -586,7 +586,11 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         if named.is_none() && !crate::formats::extension(&location.file_name()).is_some_and(|e| e.eq_ignore_ascii_case("hdf")) {
             return None;
         }
-        let reader = match crate::http::RangeReader::open(&remote) {
+        let mut options = crate::http::HttpOptions::from_env();
+        if options.block_size == crate::http::HttpOptions::default().block_size {
+            options.block_size = source::REMOTE_BLOCK;
+        }
+        let reader = match crate::http::RangeReader::open_with(&remote, options) {
             Ok(reader) => reader,
             Err(e) => return named.is_some().then_some(Err(e)),
         };
