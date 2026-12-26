@@ -12,7 +12,7 @@
 //     ogr/ogr_srs_usgs.cpp
 //     frmts/hdf5/hdf5eosparser.cpp
 
-//! HDF-EOS5 structural metadata, as GDAL's HDF5 driver reads it (`HDF5EOSParser`): the grids and
+//! HDF-EOS structural metadata: HDF-EOS5's, as GDAL's HDF5 driver reads it (`HDF5EOSParser`): the grids and
 //! swaths that `HDFEOS INFORMATION/StructMetadata.0` describes in ODL.
 //!
 //! - A grid data field (`//HDFEOS/GRIDS/<grid>/Data_Fields/<field>`) gets the grid's geotransform
@@ -24,42 +24,45 @@
 //!   the dimensions it shares with the swath's `Longitude` and `Latitude` as rows and columns
 //!   (through the dimension maps), and those arrays as its geolocation arrays (GDAL's
 //!   `GEOLOCATION` metadata), with the maps' offsets and increments.
+//!
+//! The HDF4 driver reads HDF-EOS2's structure, which is written the same way, through
+//! [`parse_odl`], [`Grid`] and [`dims_of`].
 
 use std::collections::HashMap;
 
 /// A value of an ODL statement: a string (quotes removed), or a list of them.
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(super) enum Value {
     Text(String),
     List(Vec<String>),
 }
 
 /// An ODL `GROUP` or `OBJECT`: its statements and children in file order.
 #[derive(Debug, Default, Clone)]
-struct Node {
-    name: String,
-    values: Vec<(String, Value)>,
-    children: Vec<Node>,
+pub(super) struct Node {
+    pub name: String,
+    pub values: Vec<(String, Value)>,
+    pub children: Vec<Node>,
 }
 
 impl Node {
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         self.values.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
-    fn text(&self, key: &str) -> Option<&str> {
+    pub fn text(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             Value::Text(s) => Some(s),
             Value::List(_) => None,
         }
     }
 
-    fn int(&self, key: &str) -> Option<i64> {
+    pub fn int(&self, key: &str) -> Option<i64> {
         let s = self.text(key)?;
         s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().map(|v| v as i64))
     }
 
-    fn list(&self, key: &str) -> Vec<String> {
+    pub fn list(&self, key: &str) -> Vec<String> {
         match self.get(key) {
             Some(Value::List(l)) => l.clone(),
             Some(Value::Text(s)) => vec![s.clone()],
@@ -67,11 +70,11 @@ impl Node {
         }
     }
 
-    fn numbers(&self, key: &str) -> Vec<f64> {
+    pub fn numbers(&self, key: &str) -> Vec<f64> {
         self.list(key).iter().filter_map(|s| s.trim().parse().ok()).collect()
     }
 
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
 }
@@ -84,7 +87,7 @@ fn unquote(s: &str) -> String {
 
 /// Parses ODL (`GROUP=`, `OBJECT=`, `KEY=VALUE`, lists in parentheses, values continued over
 /// several lines), as GDAL's `NASAKeywordHandler`.
-fn parse_odl(text: &str) -> Node {
+pub(super) fn parse_odl(text: &str) -> Node {
     let mut stack = vec![Node::default()];
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
     while let Some(line) = lines.next() {
@@ -247,7 +250,7 @@ const GCTP: [&str; 31] = [
     "HE5_GCTP_OBLEQA",
 ];
 
-fn dims_of(node: Option<&Node>) -> Vec<Dim> {
+pub(super) fn dims_of(node: Option<&Node>) -> Vec<Dim> {
     let Some(node) = node else { return Vec::new() };
     node.children
         .iter()
@@ -296,17 +299,7 @@ impl Eos {
                 dims.push(Dim { name: "XDim".into(), size: nx as usize });
             }
         }
-        let projection = g.text("Projection").unwrap_or_default();
-        let grid = Grid {
-            dims: dims.clone(),
-            proj_code: GCTP.iter().position(|p| *p == projection).map_or(-1, |i| i as i32),
-            origin: g.text("GridOrigin").unwrap_or_default().to_string(),
-            proj_params: g.numbers("ProjParams"),
-            zone: g.int("ZoneCode").unwrap_or(-1),
-            sphere: g.int("SphereCode").unwrap_or(-1),
-            upper_left: g.numbers("UpperLeftPointMtrs"),
-            lower_right: g.numbers("LowerRightMtrs"),
-        };
+        let grid = Grid::of(g, dims.clone());
         let Some(fields) = data_fields else { return };
         for f in &fields.children {
             let Some(field) = f.text("DataFieldName") else { continue };
@@ -441,6 +434,23 @@ pub(crate) fn packed_dms_to_degrees(packed: f64) -> f64 {
 }
 
 impl Grid {
+    /// A grid from its description, and its dimensions. HDF-EOS2 writes the names of projections
+    /// without `HE5_`.
+    pub(super) fn of(g: &Node, dims: Vec<Dim>) -> Self {
+        let projection = g.text("Projection").unwrap_or_default();
+        let known = |p: &str| p == projection || p.strip_prefix("HE5_") == Some(projection);
+        Grid {
+            dims,
+            proj_code: GCTP.iter().position(|p| known(p)).map_or(-1, |i| i as i32),
+            origin: g.text("GridOrigin").unwrap_or_default().to_string(),
+            proj_params: g.numbers("ProjParams"),
+            zone: g.int("ZoneCode").unwrap_or(-1),
+            sphere: g.int("SphereCode").unwrap_or(-1),
+            upper_left: g.numbers("UpperLeftPointMtrs"),
+            lower_right: g.numbers("LowerRightMtrs"),
+        }
+    }
+
     /// The geotransform of a grid with its origin at the upper left (GDAL's
     /// `GridMetadata::GetGeoTransform`).
     pub fn geo_transform(&self) -> Option<[f64; 6]> {
