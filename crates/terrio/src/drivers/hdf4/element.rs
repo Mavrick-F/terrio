@@ -17,8 +17,6 @@ const BLOCK: u64 = 1 << 12;
 const GAP: u64 = 1 << 14;
 /// The start of a file, asked for first.
 pub(super) const HEAD: u64 = 1 << 16;
-/// A file up to this long is asked for whole: that takes less time than finding its parts.
-const SMALL: u64 = 1 << 20;
 /// Where the first block of descriptors is.
 const FIRST: u64 = 4;
 /// The largest piece of metadata.
@@ -184,15 +182,15 @@ fn add(ranges: &mut Vec<Range<u64>>, more: Range<u64>) {
 /// Where an element is.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Place {
-    at: u64,
-    len: u64,
+    at: u32,
+    len: u32,
     /// Whether what is there describes how the element is stored.
     pub special: bool,
 }
 
 impl Place {
     pub fn range(&self) -> Range<u64> {
-        self.at..self.at.saturating_add(self.len)
+        u64::from(self.at)..u64::from(self.at) + u64::from(self.len)
     }
 }
 
@@ -202,8 +200,9 @@ pub(super) struct Directory {
     places: HashMap<Id, Place>,
     /// The elements in the order of the list.
     pub order: Vec<Id>,
-    /// Compressed bytes by where they start: they mostly follow the header that names them.
-    compressed: HashMap<u64, u64>,
+    /// Where compressed bytes start, in rising order, and how many there are: they mostly follow the
+    /// header that names them.
+    compressed: Vec<(u32, u32)>,
     /// The tables of chunks, found when the file is opened, so that a read needs only their bytes.
     tables: HashMap<u16, (Vdata, Body)>,
 }
@@ -215,7 +214,7 @@ impl Directory {
         let mut seen = HashSet::new();
         let mut count = 0;
         let len = meta.src.len();
-        meta.src.prepare(std::slice::from_ref(&(0..if len <= SMALL { len } else { HEAD })))?;
+        meta.src.prepare(std::slice::from_ref(&(0..if len <= meta.src.small() { len } else { HEAD })))?;
         let mut guessed = false;
         while at != 0 {
             if !seen.insert(at) {
@@ -230,25 +229,34 @@ impl Directory {
             let mut list = Record(&list);
             for _ in 0..count {
                 let (tag, reference) = list.id()?;
-                let (at, len) = (u64::from(list.u32()?), u64::from(list.u32()?));
+                let (at, len) = (list.u32()?, list.u32()?);
                 if tag <= NULL {
                     continue;
                 }
                 let special = tag & 0xc000 == 0x4000;
                 let id = (if special { tag & 0x3fff } else { tag }, reference);
                 // All ones: made, but never written.
-                let written = at != u64::from(u32::MAX) && len != u64::from(u32::MAX);
+                let written = at != u32::MAX && len != u32::MAX;
                 let place = if written { Place { at, len, special } } else { Place { at: 0, len: 0, special: false } };
                 if out.places.insert(id, place).is_none() {
                     out.order.push(id);
                 }
                 if id.0 == COMPRESSED && !special && written {
-                    out.compressed.insert(at, len);
+                    out.compressed.push((at, len));
                 }
             }
             at = next;
         }
+        // Mostly they are in order already.
+        out.compressed.sort_by_key(|c| c.0);
         Ok(out)
+    }
+
+    /// How many compressed bytes start at a place, if any do.
+    fn compressed_at(&self, at: u64) -> Option<u64> {
+        let after = self.compressed.partition_point(|c| u64::from(c.0) <= at);
+        let last = self.compressed.get(after.checked_sub(1)?)?;
+        (u64::from(last.0) == at).then_some(last.1.into())
     }
 
     pub fn get(&self, id: Id) -> Option<Place> {
@@ -264,7 +272,7 @@ impl Directory {
     pub fn bytes(&self, meta: &Meta<'_>, id: Id) -> Result<Vec<u8>> {
         let place = self.get(id).ok_or_else(|| Error::Format(format!("the file has no element {} {}", id.0, id.1)))?;
         if !place.special {
-            return meta.bytes(place.at, place.len);
+            return meta.bytes(place.at.into(), place.len.into());
         }
         self.load(meta, &self.resolve(meta, id)?.in_this_file()?)
     }
@@ -289,7 +297,7 @@ impl Directory {
         if depth > MAX_DEPTH {
             return format_error("an element is stored inside itself");
         }
-        let bytes = meta.bytes(place.at, place.len)?;
+        let bytes = meta.bytes(place.at.into(), place.len.into())?;
         let mut head = Record(&bytes);
         match head.u16()? {
             1 => self.linked(meta, &mut head),
@@ -325,7 +333,7 @@ impl Directory {
             }
             let list = self.get((LINKED, table)).filter(|p| !p.special);
             let list = list.ok_or_else(|| Error::Format("the list of an element's blocks is missing".into()))?;
-            let list = meta.bytes(list.at, list.len)?;
+            let list = meta.bytes(list.at.into(), list.len.into())?;
             let mut list = Record(&list);
             table = list.u16()?;
             while end < len
@@ -333,7 +341,7 @@ impl Directory {
             {
                 let place = self.get((LINKED, block)).filter(|p| block != 0 && !p.special);
                 // The first block is what was there before the element grew.
-                let size = if blocks.is_empty() { place.map_or(step, |p| p.len) } else { step };
+                let size = if blocks.is_empty() { place.map_or(step, |p| p.len.into()) } else { step };
                 if size == 0 && !blocks.is_empty() {
                     return format_error("an element is stored in blocks of no bytes");
                 }
@@ -365,7 +373,7 @@ impl Directory {
     pub fn lists(&self, meta: &Meta<'_>) -> Result<Vec<Range<u64>>> {
         let mut out = Vec::new();
         for place in self.order.iter().filter(|id| id.0 != CHUNK).filter_map(|id| self.get(*id)).filter(|p| p.special && p.len == 16) {
-            let bytes = meta.bytes(place.at, place.len)?;
+            let bytes = meta.bytes(place.at.into(), place.len.into())?;
             // Its kind, three numbers and the reference of the first list.
             if let &[0, 1, .., high, low] = bytes.get(..16).unwrap_or_default() {
                 out.extend(self.get((LINKED, u16::from_be_bytes([high, low]))).map(|p| p.range()));
@@ -414,7 +422,7 @@ impl Directory {
 
     /// Asks for the headers of chunks that don't have their bytes right after them.
     pub fn prepare_headers(&self, src: &dyn Source, ids: impl Iterator<Item = Id>) -> Result<()> {
-        let apart = ids.filter_map(|id| self.get(id)).filter(|p| p.special && !self.compressed.contains_key(&p.range().end));
+        let apart = ids.filter_map(|id| self.get(id)).filter(|p| p.special && self.compressed_at(p.range().end).is_none());
         let ranges: Vec<Range<u64>> = apart.map(|p| p.range()).collect();
         check_ends(src, &ranges)?;
         if ranges.is_empty() { Ok(()) } else { src.prepare(&ranges) }
@@ -426,9 +434,9 @@ impl Directory {
         add(ranges, place.range());
         if place.special {
             let end = place.range().end;
-            match self.compressed.get(&end) {
+            match self.compressed_at(end) {
                 // Reading follows the header itself, so a wrong guess here costs a request.
-                Some(more) => add(ranges, end..end.saturating_add(*more)),
+                Some(more) => add(ranges, end..end.saturating_add(more)),
                 None => {
                     let body = self.resolve(meta, id)?.in_this_file()?;
                     body.ranges(0..body.len(), ranges);
