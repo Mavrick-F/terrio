@@ -694,6 +694,14 @@ impl Inner {
 }
 
 impl WindowSource for Hdf4Window {
+    fn windows_are_whole_slices(&self) -> bool {
+        true
+    }
+
+    fn keeps_blocks(&self) -> bool {
+        true
+    }
+
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         Some(Box::new(Self { inner: Arc::clone(&self.inner), inputs: self.inputs.clone() }))
     }
