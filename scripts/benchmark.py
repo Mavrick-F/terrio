@@ -323,6 +323,8 @@ def modis_cases(d, out, threads):
     g = "MODIS land products (HDF4)"
     translate = ["gdal_translate", "-q"]
     deflate = ["-co", "COMPRESS=DEFLATE"]
+    # GDAL computes with nodata pixels unless told otherwise; terrio doesn't.
+    ndvi_type = ["--type", "Float32", "--NoDataValue=-9999"]
     return [
         (g, "Info of a file: MOD13A1", [t, "info", "--json", vegetation], ["gdalinfo", "-json", vegetation]),
         (g, "Info of a layer: MOD13A1 NDVI", [t, "info", "--json", ndvi], ["gdalinfo", "-json", ndvi]),
@@ -387,10 +389,10 @@ def modis_cases(d, out, threads):
         (
             g,
             "NDVI of two layers: MYD09Q1 (4800²)",
-            [t, "calc", "--input", f"A={red}", "--input", f"B={nir}", "--calc", "(B-A)/(B+A)", "--type", "Float32", o("m.tif")],
+            [t, "calc", "--input", f"A={red}", "--input", f"B={nir}", "--calc", "(B-A)/(B+A)", *ndvi_type, o("m.tif")],
             [
                 *("gdal", "raster", "calc", "-q", "-i", f"A={red}", "-i", f"B={nir}", "--calc", "(B-A)/(B+A)"),
-                *("--output-data-type", "Float32", o("m.tif")),
+                *("--output-data-type", "Float32", "--nodata", "-9999", "--propagate-nodata", o("m.tif")),
             ],
         ),
     ]
@@ -547,6 +549,9 @@ def measure_pair(commands, root, budgets, runs, tune_runs, env, validate):
         differences = errors or validate(*dirs)
     except Exception as exc:  # noqa: BLE001 - validation errors must suppress scoring
         differences = [f"validation failed: {exc}"]
+    # A difference the validator names as known is a note beside the ratio; any other withholds it.
+    known = [d for d in differences if getattr(d, "known", False)]
+    differences = [d for d in differences if d not in known]
     medians = [statistics.median(s) for s in samples]
     result = {
         "budgets": selected,
@@ -554,6 +559,7 @@ def measure_pair(commands, root, budgets, runs, tune_runs, env, validate):
         "samples": samples,
         "medians": medians,
         "validation": differences,
+        "known_differences": known,
         "timing_notes": ["wide timing range"] if any(max(s) > 2 * statistics.median(s) for s in samples) else [],
         "background_cpus": background,
     }
@@ -734,6 +740,8 @@ def main():
                 if any(difference.startswith(name + " exit") for difference in result["validation"]):
                     durations[tool] = "failed"
             status = "; ".join(result["validation"] + result["measurement_issues"]) or "pass"
+            if result["known_differences"]:
+                status += "; " + "; ".join(result["known_differences"])
             if result["timing_notes"]:
                 status += "; " + "; ".join(result["timing_notes"])
             status = status.replace("|", "/").replace("\n", " ")
