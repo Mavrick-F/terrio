@@ -70,6 +70,11 @@ def warp(threads):
     return ["gdalwarp", "-q", "-multi", "-wo", f"NUM_THREADS={threads}"]
 
 
+# gdalwarp's memory for a chunk, in MB: its values depend on it where a raster is reduced more than
+# twofold. terrio's chunks are of 64 MiB, which no option of its command changes.
+WARP_MEMORY = 64
+
+
 def mosaic(tiles, tif):
     """Use GDAL's single-process materialized mosaic command."""
     return ["gdal", "raster", "mosaic", "-q", "--resolution", "average", *tiles, tif]
@@ -381,9 +386,26 @@ def modis_cases(d, out, threads):
         ),
         (
             g,
-            "Warp to EPSG:4326, bilinear: MYD09Q1 red (4800²)",
-            [*terrio_warp(t), red, o("k.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear"],
-            [*warp(threads), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("k.tif")],
+            "Warp to EPSG:4326, nearest: MYD09Q1 red (4800²)",
+            [*terrio_warp(t), red, o("n.tif"), "--t-srs", "EPSG:4326"],
+            [*warp(threads), "-t_srs", "EPSG:4326", red, o("n.tif")],
+        ),
+        (
+            g,
+            # This tile, slanted in EPSG:4326, is reduced more than twofold along y, where GDAL gives
+            # all pixels of a chunk one kernel.
+            f"Warp to EPSG:4326, bilinear, chunks as gdalwarp -wm {WARP_MEMORY}: MYD09Q1 red (4800²)",
+            [*terrio_warp(t), red, o("k.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear", "--grid-invariant", "false"],
+            [*warp(threads), "-wm", str(WARP_MEMORY), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("k.tif")],
+        ),
+        (
+            g,
+            # terrio's default gives each pixel a kernel of its own, whatever the memory: other values,
+            # so no ratio. They differ from GDAL's about as much as GDAL's differ between two memory
+            # settings (docs/benchmarks.md).
+            "Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²)",
+            [*terrio_warp(t), red, o("p.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear"],
+            [*warp(threads), "-wm", str(WARP_MEMORY), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("p.tif")],
         ),
         (g, "Mosaic of two tiles: MYD11A2 day temperature", [t, "mosaic", *lst, o("l.tif")], mosaic(lst, o("l.tif"))),
         (
