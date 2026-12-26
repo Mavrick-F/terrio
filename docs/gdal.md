@@ -127,7 +127,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 
 ## The optional GDAL backend
 
-For the long tail of formats (HDF4, NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
+For the long tail of formats (NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
 terrio can hand files to GDAL. The backend is a cargo feature, `gdal`, off by default: it adds
 a C dependency, and builds need GDAL 3.4 or later installed where `pkg-config` (or
 `GDAL_HOME`) finds it.
@@ -155,7 +155,7 @@ With the feature enabled:
   for fallback. GDAL's own resource refusals are reported as such.
 - A `GDAL:` prefix forces GDAL, even for formats terrio reads itself: `terrio info GDAL:dem.tif`,
   or `--driver gdal` on `terrio info` and `terrio convert`.
-- GDAL's dataset names work as they are: `HDF4_SDS:UNKNOWN:"file.hdf":0`, and with a `GDAL:`
+- GDAL's dataset names work as they are: `NITF_IM:0:file.ntf`, and with a `GDAL:`
   prefix those terrio reads itself (`GDAL:HDF5:"file.h5"://group/dataset`,
   `GDAL:NETCDF:"file.nc":variable`). A container of subdatasets opens
   its first one and lists the others as `SUBDATASET_N_NAME` metadata, as `gdalinfo` does.
