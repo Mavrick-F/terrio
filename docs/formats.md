@@ -752,6 +752,11 @@ lengths; not from JPEG images or from files beside the one opened, and tables (`
 read as vector layers. Checked on MOD13A1, MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every
 cell against GDAL 3.13.4.
 
+A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
+link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
+MOD13A1 file of 57 MB, 50 ms away, took 1.4 s, and 0.8 s with 64 KiB, where nothing limited the
+bandwidth, but at 100 Mbit/s 1.4 s, and 2.9 s with 64 KiB. `TERRIO_HTTP_BLOCK_SIZE=65536` sets that size.
+
 terrio differs from GDAL's reading of HDF4 where that is wrong:
 
 - a `_FillValue` that is text and no number (the `NA` of the quality layers of MOD11 and MYD11) is no
