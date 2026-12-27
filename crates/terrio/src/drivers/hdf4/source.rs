@@ -181,7 +181,7 @@ impl Source for LocalFile {
 /// The blocks a remote file is read in, unless the options say otherwise. A file's directory is in
 /// hundreds of small pieces spread over all of it: larger blocks fetch mostly what is between them.
 #[cfg(remote)]
-pub(super) const REMOTE_BLOCK: u64 = 16 << 10;
+pub(super) const REMOTE_BLOCK: u64 = 4 << 10;
 
 /// What is needed next is fetched in one request where no more than this is between two pieces: it
 /// takes less time than another request.

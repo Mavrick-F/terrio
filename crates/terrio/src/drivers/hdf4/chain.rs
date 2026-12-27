@@ -23,7 +23,9 @@ const MIN_BLOCKS: u64 = 8;
 /// The end of a file, where most of what describes it is.
 const TAIL: u64 = 1 << 18;
 /// How much of a file guesses may ask for: a tenth of it, or this.
-const MIN_BUDGET: u64 = 9 << 20;
+const MIN_BUDGET: u64 = 5_000_000;
+/// The same where blocks are searched for in long pieces.
+const MIN_SCAN_BUDGET: u64 = 9 << 20;
 const MAX_SAMPLES: u64 = 128;
 /// The most bytes to look for a block in: more of them wait until its place is better known.
 const MAX_WINDOW: u64 = 1 << 15;
@@ -110,7 +112,7 @@ pub(super) fn prefetch(src: &dyn Source, first: u64) -> Result<()> {
         at = block.next;
     }
     chain.learn(&start);
-    let mut spare = (len / 10).max(MIN_BUDGET);
+    let mut spare = (len / 10).max(MIN_SCAN_BUDGET);
     let mut asked = Asked(BTreeMap::from([(0, len.min(HEAD))]));
     // First the end, with the next block: it tells how many chunks there are.
     let mut wanted = chain.ahead();
@@ -142,7 +144,14 @@ pub(super) fn prefetch(src: &dyn Source, first: u64) -> Result<()> {
         wanted.iter().for_each(|r| chain.learn(r));
         wanted.iter().for_each(|r| asked.add(r));
         wanted = chain.ahead();
-        guesses = if round == 0 { chain.samples(span, spare) } else { chain.guesses(&asked) };
+        if round == 0 {
+            guesses = chain.samples(span, spare);
+            if !chain.scanned {
+                spare = spare.min((len / 10).max(MIN_BUDGET));
+            }
+        } else {
+            guesses = chain.guesses(&asked);
+        }
     }
     Ok(())
 }
