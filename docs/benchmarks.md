@@ -215,7 +215,8 @@ faster rows barely show.
 milliseconds: the median and the range. Each tool ran on the 1, 2 or 4 CPUs that suit it best (11
 samples), then both on one (5 samples). Outputs were compared before the times counted. The ratio is
 given where the medians differ by more than the wider of the two ranges, and is a tie otherwise.
-terrio's default bilinear has no ratio, as its values aren't GDAL's (see `--modis` below).
+terrio's default bilinear isn't scored, as it doesn't write GDAL's values: it sizes the kernel by the
+pixel and GDAL by the chunk (see `--modis` below).
 
 | Task | terrio | GDAL | Faster by | terrio, 1 CPU | GDAL, 1 CPU | Faster by |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -234,7 +235,7 @@ terrio's default bilinear has no ratio, as its values aren't GDAL's (see `--modi
 | Warp to EPSG:4326, bilinear: MOD13A1 NDVI | 141 (131–165) | 359 (349–433) | 2.6× | 325 (322–326) | 465 (461–473) | 1.4× |
 | Warp to EPSG:4326, nearest: MYD09Q1 red (4800²) | 288 (241–339) | 694 (663–753) | 2.4× | 636 (632–657) | 751 (741–760) | 1.2× |
 | Warp to EPSG:4326, bilinear, chunks as gdalwarp -wm 64: MYD09Q1 red (4800²) | 597 (370–739) | 1,280 (1,136–1,586) | 2.1× | 1,225 (1,208–1,236) | 2,001 (1,970–2,066) | 1.6× |
-| Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²) | 922 (547–975) | 1,215 (1,121–1,427) | — | 1,704 (1,693–1,753) | 2,019 (1,989–2,060) | — |
+| Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²) | 922 (547–975) | 1,215 (1,121–1,427) | not scored | 1,704 (1,693–1,753) | 2,019 (1,989–2,060) | not scored |
 | Mosaic of two tiles: MYD11A2 day temperature | 96 (92–102) | 175 (171–178) | 1.8× | 138 (135–146) | 200 (193–203) | 1.4× |
 | NDVI of two layers: MYD09Q1 (4800²) | 273 (253–336) | 1,610 (1,586–1,708) | 5.9× | 626 (606–681) | 1,740 (1,705–1,808) | 2.8× |
 
