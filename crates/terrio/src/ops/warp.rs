@@ -4013,7 +4013,7 @@ fn square_products(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     let (v01, v23) = (edge(0, 1), edge(2, 3));
     let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
     (v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs())
-        .then(|| (a * b, c * d))
+        .then_some((a * b, c * d))
 }
 
 /// Twice the area, signed, of the quadrilateral of four corners in GDAL's 00, 10, 01, 11 order.
