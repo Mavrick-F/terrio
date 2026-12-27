@@ -20,7 +20,7 @@ const PIECE: usize = 1 << 20;
 /// A number as pixels hold it.
 pub(super) trait Number: bytemuck::Pod + Send + Sync {
     /// This number, read as one of the file's byte order.
-    fn from_order(self, big: bool) -> Self;
+    fn in_order(self, big: bool) -> Self;
     fn pixels(values: Vec<Self>) -> RasterData;
     fn keep(values: Vec<Self>) -> DecodingResult;
     fn kept(values: &DecodingResult) -> Option<&[Self]>;
@@ -30,7 +30,7 @@ macro_rules! number {
     ($($t:ty, $v:ident, $x:ident => $swap:expr;)*) => {$(
         impl Number for $t {
             #[inline(always)]
-            fn from_order(self, big: bool) -> Self {
+            fn in_order(self, big: bool) -> Self {
                 let $x = self;
                 if big == cfg!(target_endian = "big") { self } else { $swap }
             }
@@ -149,11 +149,11 @@ impl Copy<'_> {
         let (from, to) = (from.get(from_at..).unwrap_or_default(), to.get_mut(to_at..).unwrap_or_default());
         if step == 1 && to_step == 1 {
             for (to, from) in to.iter_mut().zip(from).take(count) {
-                *to = from.from_order(self.big);
+                *to = from.in_order(self.big);
             }
         } else {
             for (to, from) in to.iter_mut().step_by(to_step.max(1)).zip(from.iter().step_by(step.max(1))).take(count) {
-                *to = from.from_order(self.big);
+                *to = from.in_order(self.big);
             }
         }
     }
@@ -161,7 +161,7 @@ impl Copy<'_> {
 
 fn swap<T: Number>(values: &mut [T], big: bool) {
     if size_of::<T>() > 1 && big != cfg!(target_endian = "big") {
-        values.iter_mut().for_each(|v| *v = v.from_order(big));
+        values.iter_mut().for_each(|v| *v = v.in_order(big));
     }
 }
 
