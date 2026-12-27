@@ -499,14 +499,17 @@ fn open(src: Box<dyn Source>, name: &str, selected: Option<&Selected>) -> Result
         let numbers: Vec<f64> = of_file("TransformationMatrix")?.split(',').map_while(|n| n.trim().parse().ok()).collect();
         numbers.try_into().ok()
     });
+    let geotransform = geotransform.filter(|g: &[f64; 6]| g.iter().all(|v| v.is_finite()));
+    let turned = geotransform.filter(|g| !crate::is_north_up(g));
     let crs = grid.as_ref().and_then(|g| g.crs());
     let crs = crs.or_else(|| by_gdal.and_then(|_| common::crs_from_text(&of_file("Projection")?))).unwrap_or_default();
-    let mut raster = common::raster_header(cols, rows, bands, data_type, geotransform.unwrap_or(common::NO_GEOTRANSFORM), crs, nodata)?;
+    let north_up = geotransform.filter(|_| turned.is_none()).unwrap_or(common::NO_GEOTRANSFORM);
+    let mut raster = common::raster_header(cols, rows, bands, data_type, north_up, crs, nodata)?;
     raster.metadata = items.sorted();
     let mut ds = RasterDataset::with_driver(raster, RasterDriver::HDF4, nodata.is_some());
     ds.geotransform_present = Some(geotransform.is_some());
-    if let Some(rotated) = geotransform.filter(|g| g[2] != 0.0 || g[4] != 0.0 || g[5] > 0.0) {
-        ds.set_geo_transform(rotated);
+    if let Some(turned) = turned {
+        ds.set_geo_transform(turned);
     }
     if missing.windows(2).any(|two| two[0] != two[1]) {
         ds.band_nodata = missing;

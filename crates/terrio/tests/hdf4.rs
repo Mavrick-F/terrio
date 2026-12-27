@@ -161,3 +161,34 @@ fn files_gdal_wrote_have_their_georeferencing_and_bands() {
     assert_eq!((band.raster.nodata, band.band_metadata[0].description.as_deref()), (7.0, Some("d2")));
     assert_eq!(band.raster.data.to_f64_vec()[..], whole.raster.data.to_f64_vec()[1200..]);
 }
+
+/// GDAL writes rasters that are south-up, mirrored or rotated as readily as north-up ones.
+#[test]
+fn files_gdal_wrote_can_be_turned() {
+    let bytes = std::fs::read(fixture("hdf4/by_gdal.hdf")).unwrap();
+    let north_up = b"400000.000000, 30.000000, 0.000000, 4500000.000000, 0.000000, -30.000000";
+    let at = bytes.windows(north_up.len()).position(|w| w == north_up).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pixels = values(&fixture("hdf4/by_gdal.hdf"));
+    // As long as the text they replace.
+    for text in [
+        "400000.000000, 30.000000, 0.000000, 4500000.000000, 0.000000, 30.0000000",
+        "400000.000000, -30.00000, 0.000000, 4500000.000000, 0.000000, -30.000000",
+        "400000.000000, -30.00000, 0.000000, 4500000.000000, 0.000000, 30.0000000",
+        "400000.000000, 26.000000, 15.00000, 4500000.000000, 15.00000, -26.000000",
+    ] {
+        let mut turned = bytes.clone();
+        turned[at..at + north_up.len()].copy_from_slice(text.as_bytes());
+        let path = dir.path().join("turned.hdf").to_str().unwrap().to_string();
+        std::fs::write(&path, turned).unwrap();
+        let gt: Vec<f64> = text.split(", ").map(|n| n.parse().unwrap()).collect();
+        let whole = terrio::open_raster(&path).unwrap();
+        assert_eq!(whole.geo_transform()[..], gt, "{text}");
+        assert_eq!(whole.raster.data.to_f64_vec(), pixels, "{text}");
+        let o = terrio::ops::translate::TranslateOptions { src_win: Some((3.0, 2.0, 8.0, 6.0)), ..Default::default() };
+        let part = terrio::ops::translate::translate(&whole, &o).unwrap();
+        let origin = [gt[0] + 3.0 * gt[1] + 2.0 * gt[2], gt[3] + 3.0 * gt[4] + 2.0 * gt[5]];
+        assert_eq!([part.geo_transform()[0], part.geo_transform()[3]], origin, "{text}");
+        assert_eq!(part.raster.data.to_f64_vec()[..8], pixels[2 * 30 + 3..][..8], "{text}");
+    }
+}
