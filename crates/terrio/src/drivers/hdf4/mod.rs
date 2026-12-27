@@ -587,7 +587,7 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
             return None;
         }
         let mut options = crate::http::HttpOptions::from_env();
-        if options.block_size == crate::http::HttpOptions::default().block_size {
+        if crate::config::get_any(&["TERRIO_HTTP_BLOCK_SIZE", "CPL_VSIL_CURL_CHUNK_SIZE"]).is_none() {
             options.block_size = source::REMOTE_BLOCK;
         }
         let reader = match crate::http::RangeReader::open_with(&remote, options) {
