@@ -209,6 +209,36 @@ Deflate mosaic: `terrio info --stats` of it alone takes about 4.1 s there, again
 whole of `gdaldem slope`. With all CPUs, slope is bound by that reading and the writing, so its
 faster rows barely show.
 
+## MODIS land products (HDF4), 27 December 2026
+
+`scripts/benchmark.py --modis` against GDAL 3.13.4 on 4 CPUs of an Intel Xeon at 2.80 GHz with 16 GB,
+milliseconds: the median and the range. Each tool ran on the 1, 2 or 4 CPUs that suit it best (11
+samples), then both on one (5 samples). Outputs were compared before the times counted. The ratio is
+given where the medians differ by more than the wider of the two ranges, and is a tie otherwise.
+terrio's default bilinear isn't scored, as it doesn't write GDAL's values: it sizes the kernel by the
+pixel and GDAL by the chunk (see `--modis` below).
+
+| Task | terrio | GDAL | Faster by | terrio, 1 CPU | GDAL, 1 CPU | Faster by |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Info of a file: MOD13A1 | 25 (25–26) | 82 (82–84) | 3.3× | 23 (22–23) | 80 (79–82) | 3.5× |
+| Info of a layer: MOD13A1 NDVI | 25 (24–26) | 75 (74–76) | 2.9× | 23 (22–24) | 72 (71–73) | 3.1× |
+| Statistics: MOD13A1 NDVI (2400²) | 82 (80–91) | 167 (165–173) | 2.0× | 109 (108–111) | 169 (168–171) | 1.5× |
+| To GeoTIFF: MOD13A1 NDVI | 58 (56–61) | 160 (159–165) | 2.7× | 89 (88–91) | 158 (157–264) | tie |
+| To GeoTIFF (Deflate, tiled): MOD13A1 NDVI | 95 (90–107) | 201 (197–208) | 2.1× | 219 (218–221) | 296 (295–298) | 1.4× |
+| To COG (Deflate): MOD13A1 NDVI | 131 (130–144) | 298 (295–305) | 2.3× | 308 (308–309) | 433 (428–453) | 1.4× |
+| To GeoTIFF: MYD09Q1 red (4800²) | 89 (86–94) | 446 (443–452) | 5.0× | 221 (220–222) | 441 (440–442) | 2.0× |
+| To COG (Deflate): MYD09Q1 red (4800²) | 489 (478–514) | 971 (957–988) | 2.0× | 1,637 (1,630–1,646) | 1,771 (1,753–1,774) | 1.1× |
+| Window 512²: MOD13A1 NDVI | 32 (31–33) | 104 (103–106) | 3.3× | 36 (36–40) | 104 (103–105) | 2.9× |
+| Reduced to 600², nearest: MOD13A1 NDVI | 53 (52–54) | 155 (154–157) | 2.9× | 52 (52–53) | 154 (153–155) | 3.0× |
+| Reduced to 600², average: MOD13A1 NDVI | 57 (55–65) | 169 (168–180) | 3.0× | 99 (97–99) | 167 (167–169) | 1.7× |
+| Warp to EPSG:4326, nearest: MOD13A1 NDVI | 96 (93–99) | 263 (262–270) | 2.7× | 188 (187–189) | 268 (268–272) | 1.4× |
+| Warp to EPSG:4326, bilinear: MOD13A1 NDVI | 132 (126–142) | 335 (331–353) | 2.5× | 315 (315–317) | 450 (449–453) | 1.4× |
+| Warp to EPSG:4326, nearest: MYD09Q1 red (4800²) | 270 (229–309) | 644 (621–670) | 2.4× | 627 (619–654) | 723 (721–736) | 1.2× |
+| Warp to EPSG:4326, bilinear, chunks as gdalwarp -wm 64: MYD09Q1 red (4800²) | 566 (359–591) | 1,105 (1,080–1,139) | 2.0× | 1,157 (1,154–1,170) | 1,896 (1,883–1,948) | 1.6× |
+| Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²) | 881 (506–918) | 1,105 (1,083–1,164) | not scored | 1,622 (1,618–1,624) | 1,894 (1,872–1,955) | not scored |
+| Mosaic of two tiles: MYD11A2 day temperature | 92 (86–95) | 167 (165–172) | 1.8× | 116 (114–119) | 165 (163–165) | 1.4× |
+| NDVI of two layers: MYD09Q1 (4800²) | 230 (210–252) | 1,533 (1,530–1,568) | 6.7× | 541 (537–543) | 1,528 (1,521–1,548) | 2.8× |
+
 ## Running the benchmarks
 
 Use the latest GDAL release and matching Python bindings. The commands below pin the version
