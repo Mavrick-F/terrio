@@ -2128,6 +2128,7 @@ impl<'a> Plan<'a> {
             sum_scale: s.sum_scale,
             seq_accum: false,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -2405,19 +2406,58 @@ fn warp_data_masked(
     if let Some(c) = cancel {
         c.check()?;
     }
-    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = super::build_affine_raster_data(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.band_nodata = p.dst_nodata_all.clone();
-    inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o, initial.is_none());
     Ok(ds)
 }
 
-/// Copies the first source's color metadata and, with [`WarpOptions::copy_metadata`], the
-/// sources' dataset items and band information.
-fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
+/// Copies the first source's color metadata, optional band scales and offsets (omitted when
+/// warping onto caller-supplied destination pixels), and with [`WarpOptions::copy_metadata`],
+/// the sources' dataset items and band information.
+fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions, copy_scales: bool) {
     inherit_color_metadata(out, srcs[0], alpha, o);
+    if copy_scales {
+        inherit_scales(out, srcs, alpha, None);
+    }
     if o.copy_metadata {
         inherit_dataset_items(out, srcs, alpha);
         inherit_band_info(out, srcs);
+    }
+}
+
+/// Copies the scale and offset of the source band each output band comes from, when there is one
+/// source, as `gdalwarp` does, also with `-nomd` (reference: GDAL 3.13.4). `selection`: the 1-based
+/// source band (or complex component plane) indices read, when a subset or reordering is requested.
+fn inherit_scales(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, selection: Option<&[usize]>) {
+    let &[src] = srcs else { return };
+    if out.complex != src.complex {
+        return;
+    }
+    let out_bands = out.band_count();
+    let mut assign = |src_band: Option<usize>, dst_band: usize| {
+        let Some(m) = src_band.and_then(|b| src.band_metadata.get(b)).filter(|m| m.scale.is_some() || m.offset.is_some()) else {
+            return;
+        };
+        if out.band_metadata.len() <= dst_band {
+            out.band_metadata.resize_with(out_bands.max(dst_band + 1), Default::default);
+        }
+        if let Some(to) = out.band_metadata.get_mut(dst_band) {
+            (to.scale, to.offset) = (m.scale, m.offset);
+        }
+    };
+    if out.complex {
+        for (sb_pair, db_pair) in alpha.data_src.as_chunks::<2>().0.iter().zip(alpha.data_dst.as_chunks::<2>().0) {
+            let sb = sb_pair[0];
+            let db = db_pair[0] / 2;
+            let band = selection.map_or(Some(sb / 2), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)).map(|p| p / 2));
+            assign(band, db);
+        }
+        return;
+    }
+    for (&sb, &db) in alpha.data_src.iter().zip(&alpha.data_dst) {
+        let band = selection.map_or(Some(sb), |bands| bands.get(sb).and_then(|b| b.checked_sub(1)));
+        assign(band, db);
     }
 }
 
@@ -2996,12 +3036,15 @@ fn warp_reader_selected(
         c.check()?;
     }
     t.check_policy()?;
-    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = super::build_affine_raster_data(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.complex = header.complex && p.alpha.src_alpha.is_none() && p.alpha.dst_alpha.is_none();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
     if selection.is_none_or(|bands| bands[0] == 1) {
         inherit_color_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
+    }
+    if ds.complex == src_complex {
+        inherit_scales(&mut ds, &p.datasets(), &p.alpha, selection);
     }
     // Unlike the whole-source warps, a subset of bands copies no band information: GDAL copies
     // them by index only when the source and output band counts are equal. That index is the
@@ -3156,26 +3199,6 @@ fn warp_paths_with_alpha_bits(paths: &[String], o: &WarpOptions, dst_alpha_bits:
     warp_sources_with_alpha_bits(&mut readers, &o, dst_alpha_bits)
 }
 
-/// The warped raster of `grid`, holding `out`, whatever its geotransform.
-fn output_dataset(grid: Grid, out: RasterData, bands: usize, nodata: Option<f64>, srs: &SpatialRef) -> Result<RasterDataset> {
-    let (stored, gt) = stored_grid(grid);
-    let mut ds = super::build_raster_data(stored, out, bands, nodata, srs)?;
-    if let Some(gt) = gt {
-        ds.set_geo_transform(gt);
-    }
-    Ok(ds)
-}
-
-/// `grid` with a north-up geotransform, as rasters are built, and its own geotransform when it
-/// is not north-up (a rotated [`WarpOptions::dst_transform`]), to set on the output after.
-fn stored_grid(grid: Grid) -> (Grid, Option<[f64; 6]>) {
-    if crate::is_north_up(&grid.geo_transform) {
-        (grid, None)
-    } else {
-        (Grid { geo_transform: [0.0, 1.0, 0.0, grid.height as f64, 0.0, -1.0], ..grid }, Some(grid.geo_transform))
-    }
-}
-
 /// Warps rasters as [`warp`] does and writes the output to `path`. A single source without a
 /// cutline is read a chunk at a time (the source window each chunk of the output needs), and a
 /// GeoTIFF output written as its rows are done: neither is held whole. Otherwise (and when
@@ -3265,6 +3288,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // As in `warp_reader_selected`: the values are those of a chunk warped as `f64`.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     if src.has_mask() {
         ctx.global_validity = true;
@@ -3275,10 +3300,10 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
     let fill_data = p.fill_data();
     let fill_out = p.fill_out();
-    let (stored, gt) = stored_grid(grid);
+    let (stored, gt) = super::stored_grid(grid);
     let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
     header.band_nodata = p.dst_nodata_all.clone();
-    inherit_metadata(&mut header, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut header, &p.datasets(), &p.alpha, o, true);
     if let Some(gt) = gt {
         header.set_geo_transform(gt);
     }
@@ -3322,10 +3347,22 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         }
         grow(rows, *base, upto);
         let (n, total) = ((upto - *base) * w, rows.len() / out_bands);
-        let data = crate::pixel::map_data!(&*rows, v => (0..out_bands).flat_map(|b| v[b * total..b * total + n].iter().copied()).collect());
-        crate::pixel::with_data!(rows, v => {
-            *v = (0..out_bands).flat_map(|b| v[b * total + n..(b + 1) * total].iter().copied()).collect();
-        });
+        // The rows `from..to` of each band, one band after another.
+        fn taken<T: Copy>(v: &[T], (bands, total): (usize, usize), from: usize, to: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(bands * (to - from));
+            for b in 0..bands {
+                out.extend_from_slice(&v[b * total + from..b * total + to]);
+            }
+            out
+        }
+        let data = if n == total {
+            // All of them, as most chunks have it: without a copy.
+            std::mem::replace(rows, RasterData::new_filled(out_type, 0, 0.0))
+        } else {
+            let data = crate::pixel::map_data!(&*rows, v => taken(v, (out_bands, total), 0, n));
+            crate::pixel::with_data!(rows, v => *v = taken(v, (out_bands, total), n, total));
+            data
+        };
         *base = upto;
         out.write(data, n / w)
     };
@@ -3412,35 +3449,18 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                 base: done_before as f64 / total_pixels,
                 span: (c.dw * c.dh) as f64 / total_pixels,
             });
-            // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
-            // a source don't overlap), warped.
-            let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
-            let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
-            let sink = storage.sink(storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd)));
-            match read {
-                ChunkRead::Summed(sums) => ctx.store_sum_strips(
-                    &c,
-                    &sums,
-                    &sink,
-                    chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                ),
-                ChunkRead::SumByStrips(strip) => {
-                    let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
-                    ctx.store_sum_strips(
-                        &c,
-                        &sums,
-                        &sink,
-                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                    );
-                }
-                ChunkRead::Window(window, mask) => {
-                    let (mut window, mut mask) = (*window, mask);
+            use crate::pixel::with_data;
+            // Warps the window of a chunk into `$staged`, again from its exact window when it turns
+            // out to read pixels outside the guessed one.
+            macro_rules! warp_window {
+                ($window:ident, $mask:ident, $sink:ident, $staged:ident, $density:ident, $fill:expr, $with:ident) => {{
+                    let (mut window, mut mask) = (*$window, $mask);
                     loop {
                         if let Some(c) = cancel {
                             c.check()?;
                         }
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
+                        let part = chunk_rows(&mut $staged, $density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
                         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                             Some(sa) => {
@@ -3454,7 +3474,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                             alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&window.raster, sb)).collect();
                         let combined = combine_masks(mask, alpha_valid.clone());
                         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
-                        crate::pixel::with_data!(&window.raster.data, v => {
+                        $with!(&window.raster.data, v => {
                             let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
                             let data = SrcData {
                                 bands: &typed,
@@ -3465,43 +3485,109 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                                 width: c.sw,
                                 origin: (c.sx, c.sy),
                             };
-                            ctx.warp_chunk(&c, &data, &sink, part, cancel, chunk_progress)
+                            ctx.warp_chunk(&c, &data, &$sink, part, cancel, chunk_progress)
                         })?;
                         let Some(exact) = ctx.exact_chunk(&c) else { break };
                         // Warped again from the initial value, without the first attempt's warnings.
                         c = exact;
-                        staged.iter_mut().zip(&fill_data).for_each(|(band, fill)| band.fill(*fill));
-                        if let Some(dd) = &mut staged_density {
+                        $staged.iter_mut().zip($fill).for_each(|(band, fill)| band.fill(*fill as _));
+                        if let Some(dd) = &mut $density {
                             dd.fill(0.0);
                         }
-                        sink.nudged.store(false, Ordering::Relaxed);
-                        sink.moved_all.store(false, Ordering::Relaxed);
+                        $sink.nudged.store(false, Ordering::Relaxed);
+                        $sink.moved_all.store(false, Ordering::Relaxed);
                         (window, mask) = read_window(&c)?;
                     }
-                }
+                }};
             }
-            sink.finish();
-            // Stored in the pending rows, rounded to the output type.
-            grow(&mut rows, base, c.dy + c.dh);
-            let total = rows.len() / out_bands;
-            crate::pixel::with_data!(&mut rows, v => {
-                for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
-                    for (r, line) in part.chunks(c.dw).enumerate() {
-                        let at = db * total + (c.dy + r - base) * w + c.dx;
-                        for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = warp_round(*x, out_type) as _;
-                        }
+            let holds_nodata = storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd));
+            let sink = storage.sink(holds_nodata);
+            let read = match read {
+                // Without another type to compute in, each value is stored once, as it is written.
+                ChunkRead::Window(window, mask)
+                    if alpha_layout.dst_alpha.is_none() && storage.work_type == out_type && window.raster.data.data_type() == out_type =>
+                {
+                    grow(&mut rows, base, c.dy + c.dh);
+                    let total = rows.len() / out_bands;
+                    macro_rules! warp_same_type {
+                        ($($variant:ident),*) => {
+                            match &mut rows {
+                                $(RasterData::$variant(rows) => {
+                                    macro_rules! of_type {
+                                        ($data:expr, $v:ident => $body:block) => {
+                                            match $data {
+                                                RasterData::$variant($v) => $body,
+                                                _ => return Err(Error::InvalidData("the source's windows have different types".into())),
+                                            }
+                                        };
+                                    }
+                                    let mut staged: Vec<Vec<_>> = fill_data.iter().map(|fill| vec![*fill as _; c.dw * c.dh]).collect();
+                                    let mut density: Option<Vec<f32>> = None;
+                                    warp_window!(window, mask, sink, staged, density, &fill_data, of_type);
+                                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                                        for (r, line) in part.chunks(c.dw).enumerate() {
+                                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                                            rows[at..at + c.dw].copy_from_slice(line);
+                                        }
+                                    }
+                                })*
+                            }
+                        };
+                    }
+                    warp_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+                    sink.finish();
+                    None
+                }
+                read => Some(read),
+            };
+            if let Some(read) = read {
+                // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
+                // a source don't overlap), warped.
+                let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
+                let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
+                match read {
+                    ChunkRead::Summed(sums) => ctx.store_sum_strips(
+                        &c,
+                        &sums,
+                        &sink,
+                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    ),
+                    ChunkRead::SumByStrips(strip) => {
+                        let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
+                        ctx.store_sum_strips(
+                            &c,
+                            &sums,
+                            &sink,
+                            chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                        );
+                    }
+                    ChunkRead::Window(window, mask) => {
+                        warp_window!(window, mask, sink, staged, staged_density, &fill_data, with_data);
                     }
                 }
-                if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
-                    for (r, line) in dd.chunks(c.dw).enumerate() {
-                        let at = da * total + (c.dy + r - base) * w + c.dx;
-                        for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                sink.finish();
+                // Stored in the pending rows, rounded to the output type.
+                grow(&mut rows, base, c.dy + c.dh);
+                let total = rows.len() / out_bands;
+                crate::pixel::with_data!(&mut rows, v => {
+                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                        for (r, line) in part.chunks(c.dw).enumerate() {
+                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                            for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = warp_round(*x, out_type) as _;
+                            }
                         }
                     }
-                }
-            });
+                    if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
+                        for (r, line) in dd.chunks(c.dw).enumerate() {
+                            let at = da * total + (c.dy + r - base) * w + c.dx;
+                            for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                            }
+                        }
+                    }
+                });
+            }
             let pixels = c.dw as u64 * c.dh as u64;
             let done = done_pixels.fetch_add(pixels, std::sync::atomic::Ordering::Relaxed) + pixels;
             if let Some(p) = &progress {
@@ -3538,7 +3624,7 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
         .collect();
     let mut header = super::raster_header(p.grid, p.out_type, p.alpha.out_bands, nodata[0], &p.dst_srs)?;
     header.band_nodata = nodata;
-    inherit_metadata(&mut header, &[source], &p.alpha, o);
+    inherit_metadata(&mut header, &[source], &p.alpha, o, true);
     Ok(header)
 }
 
@@ -3625,7 +3711,7 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
         let m = combine(Some(m));
         return vec![m; bands.len()];
     }
-    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| crate::par::map_range(b.len(), |i| !is_nodata(b.get(i), nd))))).collect()
+    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| b.valid(nd)))).collect()
 }
 
 /// Maximum subdivisions per cutline edge during cross-CRS densification.
@@ -3921,24 +4007,38 @@ struct Chunk {
     raw_h: f64,
 }
 
-/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
-fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+/// For four transformed unit-square corners in GDAL's 00, 10, 01, 11 order that make a nearly
+/// upright rectangle, by GDAL 3.13.3's thresholds: the products of the squared lengths of its
+/// opposite edges, along x and y.
+#[inline(always)]
+fn square_products(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
     let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
     let (v01, v23) = (edge(0, 1), edge(2, 3));
     let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    let (x, y) =
-        if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
-            ((a * b).sqrt().sqrt(), (c * d).sqrt().sqrt())
-        } else {
-            let poly = [p[0], p[1], p[3], p[2]];
-            let mut area = 0.0;
-            for i in 0..4 {
-                area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-            }
-            let side = (0.5 * area.abs()).sqrt();
-            (side, side)
-        };
+    (v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs())
+        .then_some((a * b, c * d))
+}
+
+/// Twice the area, signed, of the quadrilateral of four corners in GDAL's 00, 10, 01, 11 order.
+#[inline(always)]
+fn square_area2(p: [(f64, f64); 4]) -> f64 {
+    let poly = [p[0], p[1], p[3], p[2]];
+    let mut area = 0.0;
+    for i in 0..4 {
+        area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
+    }
+    area
+}
+
+/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
+fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+    let (x, y) = if let Some((x, y)) = square_products(p) {
+        (x.sqrt().sqrt(), y.sqrt().sqrt())
+    } else {
+        let side = (0.5 * square_area2(p).abs()).sqrt();
+        (side, side)
+    };
     (x > 1e-10 && y > 1e-10).then_some((1.0 / x, 1.0 / y))
 }
 
@@ -3984,25 +4084,13 @@ fn short_edges(top: &CornerRow, bottom: &CornerRow) -> bool {
 
 /// Whether both of [`square_scales`]'s scales of `p` are surely above 0.5 (or it has none),
 /// without its square roots: a margin below the threshold leaves rounding out of the question.
-/// `false` means "compute them". It repeats `square_scales`' choice between GDAL 3.13.3's
-/// transformed-square formulas (the edge tests and their 0.35 and 0.1 thresholds): the two must
-/// change together, and [`short_edges`]' bound with them.
+/// `false` means "compute them". [`short_edges`]' bound must change with it.
 fn square_scales_above_half(p: [(f64, f64); 4]) -> bool {
-    let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
-    let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
-    let (v01, v23) = (edge(0, 1), edge(2, 3));
-    let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
+    match square_products(p) {
         // sqrt(sqrt(15.9)) < 1.9969: each scale, its inverse, is above 0.5008.
-        a * b < 15.9 && c * d < 15.9
-    } else {
-        let poly = [p[0], p[1], p[3], p[2]];
-        let mut area = 0.0;
-        for i in 0..4 {
-            area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-        }
+        Some((x, y)) => x < 15.9 && y < 15.9,
         // sqrt(0.5 * 7.9) < 1.988: the scale is above 0.503.
-        area.abs() < 7.9
+        None => square_area2(p).abs() < 7.9,
     }
 }
 
@@ -4144,6 +4232,8 @@ struct WarpContext<'a> {
     /// found once per context, which warps one source: a source in memory on a grid-invariant grid
     /// gives every chunk all of it.
     whole_window_valid: std::sync::OnceLock<bool>,
+    /// [`Self::area_tolerance`], found once.
+    area_tolerance: std::sync::OnceLock<f64>,
 }
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
@@ -4641,7 +4731,17 @@ impl Sink {
     /// directly to the output type without nodata avoidance.
     #[inline(always)]
     fn store<O: WarpOut>(&self, v: f64, band: usize) -> O {
-        if self.direct_out::<O>() { O::warp_round_from(v) } else { O::from_sink(self.value(v, band)) }
+        if self.direct_out::<O>() {
+            return O::warp_round_from(v);
+        }
+        // The same without a nodata value to move off: only a value equal to it takes the rest.
+        if self.keeps_source_values && self.out_type == O::DATA_TYPE {
+            let rounded = O::warp_round_from(v);
+            if self.nodata(band) != Some(rounded.to_f64()) {
+                return rounded;
+            }
+        }
+        O::from_sink(self.value(v, band))
     }
 
     /// The value to store for a warped value `v` of band `band` (from 0): as GDAL's kernel stores
@@ -5793,18 +5893,21 @@ impl WarpContext<'_> {
         (sx, sy)
     }
 
-    /// GDAL 3.13 samples transformed unit squares on a 10 by 10 destination grid.
+    /// GDAL 3.13 samples transformed unit squares on a 10 by 10 destination grid: that of a chunk
+    /// of its size at the output's origin, wherever the chunk is (GDAL 3.13.4). The
+    /// grid-invariant sampling takes the chunk's own.
     fn local_scales(&self, c: &Chunk) -> (f64, f64) {
         let (nx, ny) = (c.dw.min(10), c.dh.min(10));
+        let (dx, dy) = if self.grid_invariant { (c.dx, c.dy) } else { (0, 0) };
         let mut xs = Vec::with_capacity(nx * ny * 4);
         let mut ys = Vec::with_capacity(nx * ny * 4);
         let position = |i: usize, n: usize, size: usize, offset: usize| {
             offset as f64 + if n == 1 { 0.0 } else { i as f64 * size as f64 / (n - 1) as f64 - if i == n - 1 { 1.0 } else { 0.0 } }
         };
         for iy in 0..ny {
-            let y = position(iy, ny, c.dh, c.dy);
+            let y = position(iy, ny, c.dh, dy);
             for ix in 0..nx {
-                let x = position(ix, nx, c.dw, c.dx);
+                let x = position(ix, nx, c.dw, dx);
                 xs.extend([x, x + 1.0, x, x + 1.0]);
                 ys.extend([y, y, y + 1.0, y + 1.0]);
             }
@@ -5820,7 +5923,7 @@ impl WarpContext<'_> {
                 let mut corners = std::array::from_fn(|k| (xs[i + k], ys[i + k]));
                 if let Some(turn) = self.longitude_turn() {
                     let pixel = i / 4;
-                    let centre = (position(pixel % nx, nx, c.dw, c.dx) + 0.5, position(pixel / nx, ny, c.dh, c.dy) + 0.5);
+                    let centre = (position(pixel % nx, nx, c.dw, dx) + 0.5, position(pixel / nx, ny, c.dh, dy) + 0.5);
                     let mut columns = corners.map(|p| p.0);
                     self.unwrap_longitudes(&mut columns, turn, centre);
                     for (corner, column) in corners.iter_mut().zip(columns) {
@@ -5969,6 +6072,30 @@ impl WarpContext<'_> {
         row
     }
 
+    /// The centres of `width` pixels of output row `dy`, from column `dx`, on the source grid.
+    fn centre_row(&self, dx: usize, dy: usize, width: usize) -> CornerRow {
+        let mut row = CornerRow {
+            x: (0..width).map(|i| i as f64 + 0.5 + dx as f64).collect(),
+            y: vec![dy as f64 + 0.5; width],
+            ok: vec![false; width],
+        };
+        self.transform_row(&mut row.x, &mut row.y, &mut row.ok);
+        row
+    }
+
+    /// [`Self::scales_between`] for a warp of the whole row, which samples no pixel whose centre
+    /// is well outside the source ([`Self::source_point`]): those more than two pixels out, half of
+    /// a slanted tile's output, are given scales of 1.
+    fn sampled_scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> RowScales {
+        if self.kernel_version == KernelVersion::Gdal312 || self.longitude_turn().is_some() {
+            return RowScales { of: self.scales_between(dx, dy, width, top, bottom), centres: None };
+        }
+        let centres = self.centre_row(dx, dy, width);
+        let (w, h) = (self.src_w as f64 + 2.0, self.src_h as f64 + 2.0);
+        let sampled: Vec<bool> = centres.x.iter().zip(&centres.y).map(|(&x, &y)| x > -2.0 && x < w && y > -2.0 && y < h).collect();
+        RowScales { of: self.square_scales_between(None, dx, dy, width, top, bottom, Some(&sampled)), centres: Some(centres) }
+    }
+
     /// The kernel scales of output row `dy`'s pixels from column `dx`, from its `top` and `bottom`
     /// [`Self::corner_row`]s.
     fn scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> Vec<(f64, f64)> {
@@ -5976,18 +6103,61 @@ impl WarpContext<'_> {
         if self.kernel_version == KernelVersion::Gdal312 {
             return self.axis_range_scales_between(turn, dx, dy, width, top, bottom);
         }
-        (0..width)
-            .map(|i| {
-                if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
-                    return (1.0, 1.0);
+        self.square_scales_between(turn, dx, dy, width, top, bottom, None)
+    }
+
+    /// [`Self::scales_between`] with GDAL 3.13.3's transformed squares: [`Self::footprint_scales`]'s
+    /// arithmetic on each pixel's corners, but the roots and divisions of near-rectangular
+    /// footprints, most of its time, are taken for the row together, which the compiler vectorizes.
+    /// Pixels that aren't `sampled` have scales of 1.
+    #[allow(clippy::too_many_arguments)]
+    fn square_scales_between(
+        &self,
+        turn: Option<f64>,
+        dx: usize,
+        dy: usize,
+        width: usize,
+        top: &CornerRow,
+        bottom: &CornerRow,
+        sampled: Option<&[bool]>,
+    ) -> Vec<(f64, f64)> {
+        let half_turn = turn.map_or(f64::INFINITY, |turn| turn / 2.0);
+        // Their four-tap kernels never read a scale above 0.5: see `footprint_scales`.
+        let four_tap = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic);
+        let (tx, ty, bx, by) = (&top.x[..width + 1], &top.y[..width + 1], &bottom.x[..width + 1], &bottom.y[..width + 1]);
+        let (tok, bok) = (&top.ok[..width + 1], &bottom.ok[..width + 1]);
+        let mut scales = vec![(1.0, 1.0); width];
+        // The products of squared opposite edges that become scales, and their pixels.
+        let (mut at, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, scale) in scales.iter_mut().enumerate() {
+            if sampled.is_some_and(|s| !s[i]) || !(tok[i] && tok[i + 1] && bok[i] && bok[i + 1]) {
+                continue;
+            }
+            let p = [(tx[i], ty[i]), (tx[i + 1], ty[i + 1]), (bx[i], by[i]), (bx[i + 1], by[i + 1])];
+            let spans_turn = half_turn.is_finite() && {
+                let (lo, hi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.0), hi.max(q.0)));
+                hi - lo > half_turn
+            };
+            match square_products(p).filter(|_| !spans_turn) {
+                // As `square_scales_above_half`.
+                Some((x, y)) if four_tap && x < 15.9 && y < 15.9 => {}
+                Some((x, y)) => {
+                    at.push(i);
+                    xs.push(x);
+                    ys.push(y);
                 }
-                self.footprint_scales(
-                    turn,
-                    [(top.x[i], top.y[i]), (top.x[i + 1], top.y[i + 1]), (bottom.x[i], bottom.y[i]), (bottom.x[i + 1], bottom.y[i + 1])],
-                    Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5)),
-                )
-            })
-            .collect()
+                None => *scale = self.footprint_scales(turn, p, Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5))),
+            }
+        }
+        for v in [&mut xs, &mut ys] {
+            v.iter_mut().for_each(|v| *v = v.sqrt().sqrt());
+        }
+        for ((i, x), y) in at.into_iter().zip(xs).zip(ys) {
+            if x > 1e-10 && y > 1e-10 {
+                scales[i] = (1.0 / x, 1.0 / y);
+            }
+        }
+        scales
     }
 
     /// [`Self::scales_between`] with GDAL 3.12.1's axis ranges: [`Self::footprint_scales`]'s
@@ -6199,9 +6369,9 @@ impl WarpContext<'_> {
                     #[cfg(not(test))]
                     let unit_rows = true;
                     let scales = (!(unit_rows && short_edges_suffice && short_edges(&top, &bottom)))
-                        .then(|| self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
+                        .then(|| self.sampled_scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
                         .filter(|scales| {
-                            !(unit_rows && scales.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
+                            !(unit_rows && scales.of.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
                         });
                     #[cfg(test)]
                     if scales.is_none() {
@@ -6218,7 +6388,7 @@ impl WarpContext<'_> {
                 return;
             }
             let row = row_offset + local_row;
-            let scales = per_pixel_scales.then(|| self.pixel_scales_row(c.dx, c.dy + row, c.dw));
+            let scales = per_pixel_scales.then(|| RowScales { of: self.pixel_scales_row(c.dx, c.dy + row, c.dw), centres: None });
             self.warp_row(c, &k, sink, row, scales, &mut out)
         });
     }
@@ -6230,7 +6400,7 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
     ) {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
@@ -6265,15 +6435,15 @@ impl WarpContext<'_> {
             match self.resampling {
                 Resampling::Bilinear => {
                     if scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
-                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
                             k.bilinear_unmasked(fx, fy, sink, bands, i)
                         });
                     } else if scales.is_none() {
-                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
                             k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
                         });
                     } else {
-                        self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                             if self.is_four_tap(k.xscale, k.yscale) {
                                 k.bilinear_unmasked(fx, fy, sink, bands, i)
                             } else {
@@ -6283,7 +6453,7 @@ impl WarpContext<'_> {
                     }
                 }
                 Resampling::Cubic => {
-                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                         if self.is_four_tap(k.xscale, k.yscale) {
                             k.cubic_unmasked(fx, fy, sink, bands, i)
                         } else {
@@ -6292,13 +6462,15 @@ impl WarpContext<'_> {
                     });
                 }
                 method => {
-                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                         k.general_unmasked_with(fx, fy, sink, bands, i, move |x| method.weight(x))
                     });
                 }
             }
+        } else if self.resampling == Resampling::Bilinear && scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
+            self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| k.bilinear_masked(fx, fy, sink, bands, i));
         } else {
-            self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+            self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                 let four = self.is_four_tap(k.xscale, k.yscale);
                 let mut found = false;
                 for (b, o) in bands.iter_mut().enumerate() {
@@ -6339,7 +6511,6 @@ impl WarpContext<'_> {
             row,
             None,
             out,
-            true,
             #[inline(always)]
             |k, ix, iy, _, _, bands, i| {
                 let mut found = false;
@@ -6367,9 +6538,8 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
-        nearest: bool,
         sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
     ) {
         // Include stored masks/cutlines as well as nodata, but skip the all-band
@@ -6377,19 +6547,13 @@ impl WarpContext<'_> {
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
         // With one band, the unified check below already tests the band's own validity.
         let all_bands = global_validity && !(self.unified_center && self.bands == 1);
-        let mut xs = vec![0.0; c.dw];
-        let mut ys = vec![0.0; c.dw];
-        let mut ok = vec![false; c.dw];
+        let (scales, centres) = scales.map_or((None, None), |s| (Some(s.of), s.centres));
+        let CornerRow { x: mut xs, y: mut ys, ok } = centres.unwrap_or_else(|| self.centre_row(c.dx, c.dy + row, c.dw));
         let (sxo, syo, sw, sh) = (c.sx as f64, c.sy as f64, c.sw as f64, c.sh as f64);
         let wrap = self.source_wrap();
         let bounds = if self.grid_invariant { (0, 0, self.src_w, self.src_h) } else { (c.sx, c.sy, c.sw, c.sh) };
         {
             let y = row as f64 + 0.5 + c.dy as f64;
-            for (i, x) in xs.iter_mut().enumerate() {
-                *x = i as f64 + 0.5 + c.dx as f64;
-            }
-            ys.iter_mut().for_each(|v| *v = y);
-            self.transform_row(&mut xs, &mut ys, &mut ok);
             // Within a guessed window, a point this far from its sides reads nothing outside it
             // ([`Self::tap_box`]): only the others are checked.
             let margin = if self.guessed {
@@ -6398,24 +6562,23 @@ impl WarpContext<'_> {
             } else {
                 0.0
             };
-            // Without masks or per-pixel outputs besides the bands, a point inside the window on
-            // the first try needs none of the general loop's checks: `source_point` would return
-            // it unchanged (no retry, no longitude shift) and no validity test applies, so it is
-            // sampled here as the general loop samples it, with its own scales where it has them.
+            // Without shared masks, alpha, density or tests over all bands, a point inside the window
+            // on the first try needs few of the general loop's checks: `source_point` would return
+            // it unchanged (no retry, no longitude shift), so it is sampled here as the general loop
+            // samples it, with its own scales where it has them. The centre's validity is tested,
+            // and the written pixels are recorded, here too.
             // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
             // from those of area-based methods, nor those with a negative zero): without planes,
-            // `unified_center` tests nothing. Nearest, whose loop is short, also tests the centre's
-            // validity and records the written pixels here.
+            // `unified_center` tests nothing.
             let lean = !all_bands
-                && (nearest || !self.unified_center || k.src.valid.iter().all(Option::is_none))
                 && k.src.shared_valid.is_none()
                 && k.src.alpha_valid.is_none()
-                && (nearest || out.written.is_none())
                 && !sink.avoid_all_nodata
                 && out.dst_density.is_none()
                 && !wrap.global;
             #[cfg(test)]
             let lean = lean && !GENERAL_ROWS.load(Ordering::Relaxed);
+            let test_center = self.unified_center && k.src.valid.first().is_some_and(Option::is_some);
             let (bx, by, bw, bh) = (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64);
             // The two limits on each side, merged: `a >= lo1 && a >= lo2` is `a >= lo1.max(lo2)`.
             let (x_lo, y_lo) = (bx.max(sxo + margin), by.max(syo + margin));
@@ -6442,7 +6605,7 @@ impl WarpContext<'_> {
                         // `px >= x_lo >= 0` and `px < src_w`: `as i64` equals `as usize` here, in fewer instructions.
                         let ix = ((px + 1e-10) as i64 as usize - c.sx).min(c.sw - 1);
                         let iy = ((py + 1e-10) as i64 as usize - c.sy).min(c.sh - 1);
-                        if nearest && self.unified_center && !k.valid(0, ix, iy) {
+                        if test_center && !k.valid(0, ix, iy) {
                             continue;
                         }
                         let k = if let (Some(scales), Some(local)) = (&scales, &mut local) {
@@ -6452,10 +6615,7 @@ impl WarpContext<'_> {
                             k
                         };
                         let found = sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
-                        if nearest
-                            && found
-                            && let Some(w) = &mut out.written
-                        {
+                        if found && let Some(w) = &mut out.written {
                             w[i] = true;
                         }
                         #[cfg(test)]
@@ -6530,11 +6690,12 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
         nearest: bool,
         sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<(f64, f64)>,
     ) {
+        let scales = scales.map(|s| s.of);
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
         let keep = nearest && sink.keeps_source_values;
         let all_bands = global_validity && !(self.unified_center && self.bands == 1);
@@ -6819,6 +6980,34 @@ impl WarpContext<'_> {
         }
     }
 
+    /// How far past a source pixel's edge, in source pixels, rounding alone can put an output
+    /// pixel's edge that lies on it: the area methods take a footprint reaching no further into a
+    /// pixel as not reaching it. GDAL (3.13.3) allows 1e-10 whatever the grid, less than the
+    /// rounding of 0.1 m pixels at UTM coordinates; here that is the least allowed. An edge goes
+    /// from the output grid to georeferenced coordinates and on to source pixels, each step
+    /// rounding terms as large as the coordinates in pixels.
+    fn area_tolerance(&self) -> f64 {
+        *self.area_tolerance.get_or_init(|| self.find_area_tolerance())
+    }
+
+    fn find_area_tolerance(&self) -> f64 {
+        if self.t.src_gcp.is_some() {
+            return AREA_TOLERANCE;
+        }
+        let (w, h) = (self.src_w as f64, self.src_h as f64);
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, r)| apply_gt(&self.t.src_gt, c, r));
+        // An output grid's origin far from the source rounds more than the source's coordinates.
+        // In another CRS its size says nothing in source pixels; what the change of CRS gives is
+        // rounded as the source's coordinates are.
+        let origin = self.t.ct.is_none().then_some((self.t.dst_gt[0], self.t.dst_gt[3]));
+        let (x, y) = corners.into_iter().chain(origin).fold((0.0f64, 0.0f64), |(x, y), p| (x.max(p.0.abs()), y.max(p.1.abs())));
+        let g = &self.t.src_inv;
+        let terms = |k: usize| g[k].abs() + g[k + 1].abs() * x + g[k + 2].abs() * y;
+        // At most three units of rounding in terms of half this size, and room to spare. The
+        // upper limit keeps coordinates too coarse for their pixels from dropping parts that count.
+        (4.0 * f64::EPSILON * terms(0).max(terms(3))).clamp(AREA_TOLERANCE, 1e-4)
+    }
+
     /// The area-based methods other than `sum` (average, mode, min, max, quantiles, RMS): each
     /// output pixel summarizes the source inside both its footprint and the chunk's source window,
     /// each source pixel weighed by its part inside them.
@@ -6838,6 +7027,7 @@ impl WarpContext<'_> {
         let (mut x2, mut y2, mut o2) = (vec![0.0; n], vec![0.0; n], vec![false; n]);
         let (sxo, syo, sw, sh) = (c.sx as f64, c.sy as f64, c.sw as f64, c.sh as f64);
         let mut values: Vec<(f64, f64)> = Vec::new();
+        let tolerance = self.area_tolerance();
         {
             for i in 0..n {
                 x1[i] = (i + c.dx) as f64;
@@ -6867,10 +7057,10 @@ impl WarpContext<'_> {
                 // edges: on the window's left or top edge, its first column or row; on its right or
                 // bottom edge, none. A footprint across the source's longitude cut counts on both
                 // of its sides ([`Self::footprint_moves`]).
-                const EPS: f64 = 1e-10;
-                let meets = |lo: f64, hi: f64, size: f64| lo < size - EPS && (hi > EPS || (hi - lo <= EPS && lo > -EPS));
+                let (ex, ey) = (edge_tolerance(bx - ax, tolerance), edge_tolerance(by - ay, tolerance));
+                let meets = |lo: f64, hi: f64, size: f64, e: f64| lo < size - e && (hi > e || (hi - lo <= e && lo > -e));
                 let (fy0, fy1) = (ay - syo, by - syo);
-                if !meets(fy0, fy1, sh) {
+                if !meets(fy0, fy1, sh, ey) {
                     continue;
                 }
                 // Each part's columns, and its bounds along x.
@@ -6881,12 +7071,12 @@ impl WarpContext<'_> {
                     if fx0 > fx1 {
                         continue;
                     }
-                    if !meets(fx0, fx1, sw) {
+                    if !meets(fx0, fx1, sw, ex) {
                         continue;
                     }
                     let (xmin, xmax) = (fx0.max(0.0), fx1.min(sw));
-                    let ix0 = (xmin + EPS).floor().max(0.0) as usize;
-                    let mut ix1 = ((xmax - EPS).ceil().max(0.0) as usize).min(c.sw);
+                    let ix0 = (xmin + ex).floor().max(0.0) as usize;
+                    let mut ix1 = ((xmax - ex).ceil().max(0.0) as usize).min(c.sw);
                     if ix0 == ix1 && ix1 < c.sw {
                         ix1 += 1;
                     }
@@ -6905,8 +7095,8 @@ impl WarpContext<'_> {
                 // a column of its own weighs 1, as one without width does.
                 let split = parts.len() == 2;
                 let (ymin, ymax) = (fy0.max(0.0), fy1.min(sh));
-                let iy0 = (ymin + EPS).floor().max(0.0) as usize;
-                let mut iy1 = ((ymax - EPS).ceil().max(0.0) as usize).min(c.sh);
+                let iy0 = (ymin + ey).floor().max(0.0) as usize;
+                let mut iy1 = ((ymax - ey).ceil().max(0.0) as usize).min(c.sh);
                 if iy0 == iy1 && iy1 < c.sh {
                     iy1 += 1;
                 }
@@ -7074,17 +7264,19 @@ impl WarpContext<'_> {
         }
         let mut xs = polygon.map(|p| p.0);
         let moves = self.footprint_moves(&mut xs, (x + 0.5, y + 0.5));
-        // Match the existing area-kernel boundary tolerance. Equivalent longitude
+        // Match the existing area-kernel boundary tolerance: a corner that close to a pixel's
+        // edge cannot be told from one on it, so the areas are no less exact. Equivalent longitude
         // numberings must not create vanishing overlaps in a neighboring source cell.
-        let snap = |v: f64| if (v - v.round()).abs() <= 1e-10 { v.round() } else { v };
+        let tolerance = self.area_tolerance();
+        let snap = |v: f64| if (v - v.round()).abs() <= tolerance { v.round() } else { v };
         let mut parts = moves.into_iter().flatten().filter_map(|shift| {
             let (left, right) = self.footprint_clip(shift, moves[0].unwrap());
             let points = std::array::from_fn(|j| (snap(xs[j] + shift - c.sx as f64), snap(polygon[j].1 - c.sy as f64)));
             let clip = (left - c.sx as f64, right - c.sx as f64);
             if split_pole {
-                SumFootprint::new_angular_clipped(points, c.sw, c.sh, clip)
+                SumFootprint::new_angular_clipped(points, c.sw, c.sh, clip, tolerance)
             } else {
-                SumFootprint::new_clipped(std::array::from_fn(|j| points[2 * j]), c.sw, c.sh, clip)
+                SumFootprint::new_clipped(std::array::from_fn(|j| points[2 * j]), c.sw, c.sh, clip, tolerance)
             }
         });
         let mut footprint = parts.next()?;
@@ -7220,10 +7412,17 @@ impl WarpContext<'_> {
             return None;
         }
         let moves = self.footprint_moves(&mut xs, ((c.dx + i) as f64 + 0.5, (c.dy + row) as f64 + 0.5));
+        let tolerance = self.area_tolerance();
         // In the pixels of the chunk's source window.
         let mut parts = moves.into_iter().flatten().filter_map(|s| {
             let (left, right) = self.footprint_clip(s, moves[0].unwrap());
-            SumFootprint::new_clipped(std::array::from_fn(|j| (xs[j] + s - sxo, ys[j] - syo)), c.sw, c.sh, (left - sxo, right - sxo))
+            SumFootprint::new_clipped(
+                std::array::from_fn(|j| (xs[j] + s - sxo, ys[j] - syo)),
+                c.sw,
+                c.sh,
+                (left - sxo, right - sxo),
+                tolerance,
+            )
         });
         let mut footprint = parts.next()?;
         footprint.next = parts.next().map(Box::new);
@@ -7535,6 +7734,10 @@ struct SumFootprint {
     cols: (usize, usize),
     rows: (usize, usize),
     shares: Shares,
+    /// A share no larger than this may be a sliver of rounding. A `sum` adds it, so that the total
+    /// is kept, but an output pixel holding no other stays invalid; the other methods skip it.
+    /// 0 when the footprint is too small to tell ([`sliver_area`]).
+    sliver: f64,
     /// The footprint's part on the other side of the source's longitude cut, a whole turn of
     /// longitude along x, in the same rows ([`WarpContext::footprint_moves`]).
     next: Option<Box<SumFootprint>>,
@@ -7557,12 +7760,12 @@ enum Shares {
 impl SumFootprint {
     /// Pole-limit vertices form a polygon with up to eight corners; repeated corners
     /// contribute no edge. Reuse the quadrilateral's bounds and ownership clipping.
-    fn new_angular_clipped(q: [(f64, f64); 8], sw: usize, sh: usize, clip: (f64, f64)) -> Option<Self> {
+    fn new_angular_clipped(q: [(f64, f64); 8], sw: usize, sh: usize, clip: (f64, f64), tolerance: f64) -> Option<Self> {
         let (x0, x1, y0, y1) =
             q.iter().fold((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY), |(x0, x1, y0, y1), &(x, y)| {
                 (x0.min(x), x1.max(x), y0.min(y), y1.max(y))
             });
-        let mut footprint = Self::new_clipped([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], sw, sh, clip)?;
+        let mut footprint = Self::new_clipped([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], sw, sh, clip, tolerance)?;
         let (cols, rows) = (footprint.cols, footprint.rows);
         let mut edges = QuadEdges::new(&q.map(|(x, y)| (x - cols.0 as f64, y - rows.0 as f64)), cols.1 - cols.0, rows.1 - rows.0);
         for edge in edges.edges.iter_mut().flatten() {
@@ -7570,6 +7773,7 @@ impl SumFootprint {
             edge.hi = edge.hi.min(footprint.x.1 - cols.0 as f64);
         }
         footprint.shares = Shares::Angular(Box::new(edges));
+        footprint.sliver = sliver_area(&q, (x1 - x0, y1 - y0), tolerance);
         Some(footprint)
     }
 
@@ -7584,7 +7788,7 @@ impl SumFootprint {
             for part in parts.into_iter().flatten() {
                 part.shares((y, y + 1), areas);
                 for (x, &weight) in (part.cols.0..part.cols.1).zip(areas.iter()) {
-                    if weight > 0.0 && k.valid(band, x, y) {
+                    if weight > part.sliver && k.valid(band, x, y) {
                         visit(k.value(band, x, y), weight);
                     }
                 }
@@ -7596,11 +7800,12 @@ impl SumFootprint {
     /// pixels; None when its bounds hold none of the window's pixels.
     #[cfg(test)]
     fn new(q: [(f64, f64); 4], sw: usize, sh: usize) -> Option<Self> {
-        Self::new_clipped(q, sw, sh, (0.0, sw as f64))
+        Self::new_clipped(q, sw, sh, (0.0, sw as f64), AREA_TOLERANCE)
     }
 
     /// Clips the quadrilateral to the placement's owned columns before computing pixel shares.
-    fn new_clipped(q: [(f64, f64); 4], sw: usize, sh: usize, clip: (f64, f64)) -> Option<Self> {
+    /// `tolerance` is [`WarpContext::area_tolerance`].
+    fn new_clipped(q: [(f64, f64); 4], sw: usize, sh: usize, clip: (f64, f64), tolerance: f64) -> Option<Self> {
         let (x0, x1) = q.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
         let unclipped = x0 >= clip.0 && x1 <= clip.1;
         let (x0, x1) = (x0.max(clip.0), x1.min(clip.1));
@@ -7609,15 +7814,22 @@ impl SumFootprint {
         }
         let (y0, y1) = q.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
         let (swf, shf) = (sw as f64, sh as f64);
-        // The window's pixels within the quadrilateral's bounds.
-        let cols = (floor_i(x0.clamp(0.0, swf)) as usize, (ceil_i(x1.clamp(0.0, swf)) as usize).min(sw));
-        let rows = (floor_i(y0.clamp(0.0, shf)) as usize, (ceil_i(y1.clamp(0.0, shf)) as usize).min(sh));
+        let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
+            || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
+        let sliver = sliver_area(&q, (x1 - x0, y1 - y0), tolerance);
+        // The window's pixels within the quadrilateral's bounds. An edge of a rectangle (or of the
+        // box around an angular footprint) that passes a pixel's edge by no more than
+        // [`AREA_TOLERANCE`] does not reach the next pixel, as in the other area methods. Larger
+        // slivers, and those of other quadrilaterals, are told by their area ([`sliver_area`]).
+        let within = |lo: f64, hi: f64, size: f64| {
+            let e = if rectangle && hi - lo > 2.0 * AREA_TOLERANCE { AREA_TOLERANCE } else { 0.0 };
+            (floor_i((lo + e).clamp(0.0, size)) as usize, ceil_i((hi - e).clamp(0.0, size)) as usize)
+        };
+        let (cols, rows) = (within(x0, x1, swf), within(y0, y1, shf));
         if cols.0 >= cols.1 || rows.0 >= rows.1 {
             return None;
         }
         let (nx, ny) = (cols.1 - cols.0, rows.1 - rows.0);
-        let rectangle = (q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0)
-            || (q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1);
         // The paths of a quadrilateral inside the window: a pixel turned by a few degrees, as a
         // change of CRS turns it, and one within 2 x 2 source pixels.
         let inside = unclipped && x0 >= 0.0 && y0 >= 0.0 && x1 <= swf && y1 <= shf;
@@ -7639,7 +7851,7 @@ impl SumFootprint {
             }
             Shares::General(edges)
         };
-        Some(Self { x: (x0, x1), y: (y0, y1), cols, rows, shares, next: None })
+        Some(Self { x: (x0, x1), y: (y0, y1), cols, rows, shares, sliver, next: None })
     }
 
     /// The shares of the footprint's pixels in the window's rows `rows.0..rows.1`, which are
@@ -7665,7 +7877,8 @@ impl SumFootprint {
     }
 
     /// Adds each valid source pixel of the footprint in the window's rows `rows.0..rows.1` (which
-    /// `k` holds), times its share, to its band's sum in `sums`, recording that one was added:
+    /// `k` holds), times its share, to its band's sum in `sums`, recording that one was added (a share
+    /// larger than [`Self::sliver`]):
     /// row after row, from the left, as many rows at a time as [`SUM_SHARE_BYTES`] holds the
     /// shares of. `areas` is scratch space. A footprint in two parts takes the shares of both for
     /// those rows, and adds them a row at a time, the part it holds first, then the other: in the
@@ -7689,7 +7902,11 @@ impl SumFootprint {
                 let (values, valid) = (k.src.bands[b], k.src.valid[b].as_deref());
                 let mut acc = *band;
                 for (j, y) in (y0..y1).enumerate() {
-                    for (x, shares) in [(self.cols.0, &areas[j * nx..(j + 1) * nx]), (next.cols.0, &others[j * mx..(j + 1) * mx])] {
+                    let parts = [
+                        (self.cols.0, self.sliver, &areas[j * nx..(j + 1) * nx]),
+                        (next.cols.0, next.sliver, &others[j * mx..(j + 1) * mx]),
+                    ];
+                    for (x, sliver, shares) in parts {
                         let start = k.index(x, y);
                         for (at, (w, v)) in (start..).zip(shares.iter().zip(&values[start..start + shares.len()])) {
                             if *w > 0.0 && valid.is_none_or(|m| m[at]) {
@@ -7702,7 +7919,7 @@ impl SumFootprint {
                                     acc.density_sum += d as f64 * w;
                                     acc.weight_sum += w;
                                 }
-                                acc.any = true;
+                                acc.any |= *w > sliver;
                             }
                         }
                     }
@@ -7741,7 +7958,7 @@ impl SumFootprint {
                                 acc.density_sum += d as f64 * w;
                                 acc.weight_sum += w;
                             }
-                            acc.any = true;
+                            acc.any |= *w > self.sliver;
                         }
                     }
                 }
@@ -7783,7 +8000,15 @@ impl SumFootprint {
     }
 }
 
-/// A row of output pixel corners on the source grid, and whether each could be transformed.
+/// The kernel scales of an output row's pixels, and their centres on the source grid when those
+/// have been transformed already.
+struct RowScales {
+    of: Vec<(f64, f64)>,
+    centres: Option<CornerRow>,
+}
+
+/// A row of output pixel corners (or centres) on the source grid, and whether each could be
+/// transformed.
 struct CornerRow {
     x: Vec<f64>,
     y: Vec<f64>,
@@ -7808,6 +8033,30 @@ impl Default for CornerBatch {
 /// transformer does not transform each point alone: the corners of columns `k * SUM_CORNER_BATCH`
 /// to `(k + 1) * SUM_CORNER_BATCH` of the whole output grid, whatever the chunk that needs them.
 const SUM_CORNER_BATCH: usize = 512;
+
+/// The least [`WarpContext::area_tolerance`], in source pixels: GDAL 3.13.3's.
+const AREA_TOLERANCE: f64 = 1e-10;
+
+/// The part of `tolerance` that a footprint of `length` source pixels along an axis allows: one so
+/// short that the tolerance could take all of it keeps to [`AREA_TOLERANCE`].
+fn edge_tolerance(length: f64, tolerance: f64) -> f64 {
+    if length > 2.0 * tolerance { tolerance } else { AREA_TOLERANCE }
+}
+
+/// About the largest area that a footprint can have inside a source pixel it only reaches by
+/// `tolerance`: a strip that wide along the footprint or the pixel, whichever is shorter. The
+/// footprint is the polygon `q`, within bounds `width` by `height`. 0 for one so small or thin
+/// that such a strip is a large part of it: its slivers cannot be told from the parts that
+/// count, and count as well. Found for each output pixel, so without a root.
+#[inline]
+fn sliver_area(q: &[(f64, f64)], (width, height): (f64, f64), tolerance: f64) -> f64 {
+    // From the first corner: far from the origin, the products would cancel.
+    let from = |p: &(f64, f64)| (p.0 - q[0].0, p.1 - q[0].1);
+    let twice: f64 = q[1..].windows(2).map(|p| (from(&p[0]), from(&p[1]))).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    // The whole length tells how thin the footprint is: one over many pixels has a small part in each.
+    let length = width + height;
+    if twice.abs() > 16.0 * tolerance * length { tolerance * length.min(std::f64::consts::SQRT_2) } else { 0.0 }
+}
 
 /// The length of the interval `[lo, hi]` inside pixel `p`, `[p, p + 1]`.
 fn overlap(lo: f64, hi: f64, p: usize) -> f64 {
@@ -8585,6 +8834,40 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if !(0.99999..=1.00001).contains(&wsum) { Some(acc / wsum) } else { Some(acc) }
     }
 
+    /// [`Self::bilinear`] of every band: the weights are computed once per output pixel, and a
+    /// band whose four taps are inside the window and valid needs no more checks.
+    #[inline(always)]
+    fn bilinear_masked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
+        let (xa, ya) = (sx - 0.5, sy - 0.5);
+        let inside = xa >= 0.0 && ya >= 0.0 && xa < (self.win.sw as i64 - 1) as f64 && ya < (self.win.sh as i64 - 1) as f64;
+        let (ix, iy) = (xa as i64, ya as i64);
+        let (rx, ry) = (1.5 - (sx - ix as f64), 1.5 - (sy - iy as f64));
+        let (w00, w10, w01, w11) = (rx * ry, (1.0 - rx) * ry, rx * (1.0 - ry), (1.0 - rx) * (1.0 - ry));
+        let div = ((w00 + w10) + w01) + w11;
+        let mut found = false;
+        for (b, o) in bands.iter_mut().enumerate() {
+            if inside && div >= 0.00001 {
+                let i00 = self.index(ix as usize, iy as usize);
+                let i01 = i00 + self.src.width;
+                let all = |valid: &[bool]| valid[i00..i00 + 2] == [true; 2] && valid[i01..i01 + 2] == [true; 2];
+                if self.src.valid[b].as_ref().is_none_or(|valid| all(valid)) {
+                    let band = self.src.bands[b];
+                    let (r0, r1) = (&band[i00..i00 + 2], &band[i01..i01 + 2]);
+                    // From 0.0, as `bilinear` adds them: four negative zeros give a positive one.
+                    let acc = (((0.0 + T::to_f64(r0[0]) * w00) + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
+                    o[out_i] = sink.store(if div == 1.0 { acc } else { acc / div }, b);
+                    found = true;
+                    continue;
+                }
+            }
+            if let Some(v) = self.bilinear(b, sx, sy) {
+                o[out_i] = sink.store(v, b);
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Unmasked multi-band [`Self::bilinear`]: computes tap coordinates and weights once per
     /// output pixel, then samples every band.
     #[inline(always)]
@@ -8612,7 +8895,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 // and cancelling large terms stay bit-for-bit identical.
                 let acc = ((T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
                 let v = if div != 1.0 { acc / div } else { acc };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -8645,7 +8928,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 acc += T::to_f64(band[idx]) * m;
             }
             let v = if normalize { acc / div } else { acc };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8670,7 +8953,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             for (b, o) in bands.iter_mut().enumerate() {
                 let win = &self.src.bands[b][base..base + span];
                 let v = if split { convolve_4x4(win, stride, cx, cy) } else { convolve_2d_seq(win, stride, &cx, &cy) };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -8695,7 +8978,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             } else {
                 ((cy[0] * r[0] + cy[1] * r[1]) + cy[2] * r[2]) + cy[3] * r[3]
             };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8799,7 +9082,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         for (b, o) in bands.iter_mut().enumerate() {
             let acc = convolve_2d_seq_fixed(&self.src.bands[b][base..base + span], stride, wxs, wys);
             let v = if normalize { acc / wsum } else { acc };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8869,7 +9152,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 let win = &self.src.bands[b][base..base + span];
                 let acc = convolve_2d_seq(win, stride, ws_x, ws_y);
                 let v = if normalize { acc / wsum } else { acc };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -8889,7 +9172,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                     for (b, o) in bands.iter_mut().enumerate() {
                         let acc = $conv(&self.src.bands[b][base..base + span], stride, wx, wy);
                         let v = if normalize { acc / wsum } else { acc };
-                        o[out_i] = O::from_sink(sink.value(v, b));
+                        o[out_i] = sink.store(v, b);
                     }
                 }
                 return true;
@@ -8905,7 +9188,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                     let win = &self.src.bands[b][base..base + span];
                     let acc = convolve_2d(win, stride, ws_x, ws_y);
                     let v = if normalize { acc / wsum } else { acc };
-                    o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                    o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
                 }
                 true
             }
@@ -9852,6 +10135,7 @@ impl RegionWarp {
             sum_scale: self.sum_scale,
             seq_accum: self.resolve_working_type,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         }
     }
 

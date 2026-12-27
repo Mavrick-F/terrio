@@ -298,6 +298,12 @@ impl VirtualRaster {
                 if let Some(description) = &meta.description {
                     info += &format!("<Description>{}</Description>", xml::escape_filename(&legal(description)));
                 }
+                if let Some(offset) = meta.offset {
+                    info += &format!("<Offset>{}</Offset>", super::fmt_number(offset));
+                }
+                if let Some(scale) = meta.scale {
+                    info += &format!("<Scale>{}</Scale>", super::fmt_number(scale));
+                }
                 if let Some(unit) = &meta.unit {
                     info += &format!("<UnitType>{}</UnitType>", xml::escape(&legal(unit)));
                 }
@@ -471,13 +477,17 @@ impl VirtualRaster {
                     .and_then(|p| crate::crs::SpatialRef::parse_literal(p).ok())
             })
             .unwrap_or_default();
+        let (stored, affine) = crate::ops::stored_grid(grid);
         let mut header = crate::ops::raster_header(
-            grid,
+            stored,
             super::common_type(self.layout.bands.iter().map(|b| b.data_type)),
             self.layout.bands.len(),
             first.nodata,
             &effective_srs,
         )?;
+        if let Some(gt) = affine {
+            header.set_geo_transform(gt);
+        }
         header.driver = crate::formats::RasterDriver::VRT;
         header.geotransform_present = Some(self.layout.geo_transform.is_some());
         header.band_nodata = self.layout.bands.iter().map(|b| b.nodata).collect();

@@ -1263,6 +1263,9 @@ dropped; letter case is ignored in both comparisons; and band `STATISTICS_*` ite
 `--nomd` copies none of these, as `gdalwarp -nomd`, and a `Point` raster becomes `Area`; Python and
 R take `copy_metadata`, JavaScript `copyMetadata`. `mosaic` and `tile` do not copy the items.
 
+A single input's band scales and offsets are copied too, also with `--nomd`, as `gdalwarp` does (GDAL
+3.13.4). `mosaic` keeps those that all its inputs share, and warns where they differ.
+
 Unlike `gdalwarp`, these are left out too:
 
 - dataset `STATISTICS_*` items, and the `TIFFTAG_*` items of a GeoTIFF;
@@ -4376,12 +4379,12 @@ attribute or class, a base class of another topic, an abstract class that extend
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
 transient, a boolean or an enumeration, a class outside a topic, an enumeration, inheritance or a repeated or SQL-keyword table name in structures outside a topic, a structure of another topic than the class that uses it, `ANYSTRUCTURE`,
-a structure that holds itself, `OID AS`, a class, a structure, an association or a non-enumeration domain used from an imported model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+a structure that holds itself, `OID AS`, a class, an association, a structure of a topic or a non-enumeration domain used from an imported model, a structure of another model that uses a structure of a third, a structure of a main model used by another main model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
 return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be
 cut; `T_Basket` or `T_Id` as an attribute, and `T_Seq` as an attribute of a structure, with which ili2gpkg fails). Long, reserved and repeated names are
-written as ili2gpkg writes them. The header may name several models, each in a file of its own, in UTF-8 without a byte order mark; the models they import must be among the files given, are recorded in `T_ILI2DB_MODEL` as `ili2gpkg` records them (`M{ I1 I2}`, the imports in the order of their names), and give a table only to the enumeration domains the classes use. No other file given may define a model differently.
+written as ili2gpkg writes them. The header may name several models, each in a file of its own, in UTF-8 without a byte order mark; the models they import must be among the files given, are recorded in `T_ILI2DB_MODEL` as `ili2gpkg` records them (`M{ I1 I2}`, the imports in the order of their names), and give a table only to the enumeration domains the classes use and to the structures outside a topic that the classes use, alone or through each other, written with the model (`Lib.Est`) or, after `IMPORTS UNQUALIFIED`, without it. No other file given may define a model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
 ili2gpkg.
 
@@ -4946,7 +4949,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.63"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.64"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

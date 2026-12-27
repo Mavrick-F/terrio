@@ -160,6 +160,7 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     let mut source = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 128]).unwrap(), false);
     source.band_metadata =
         ["red", "nir"].map(|d| crate::BandMetadata { description: Some(d.into()), unit: Some("m".into()), ..Default::default() }).to_vec();
+    source.band_metadata[1].scale = Some(0.5);
     let mut lazy = crate::LazyRaster::from(source);
     let options = WarpOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
     let mut info = |bands: &[usize]| {
@@ -177,6 +178,14 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     // `gdalwarp -srcband 2 -srcband 1` and `-srcband 1 -srcband 1` label their outputs.
     assert_eq!(info(&[2, 1]), vec![named("red"), named("nir")]);
     assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
+    // The scale is of the selected band (GDAL 3.13.4).
+    let mut scales = |bands: &[usize]| {
+        let out = warp_lazy_bands_working(&mut lazy, bands, &options, None, false, None, None).unwrap();
+        (0..out.band_count()).map(|b| out.band_metadata.get(b).and_then(|m| m.scale)).collect::<Vec<_>>()
+    };
+    assert_eq!(scales(&[1, 2]), [None, Some(0.5)]);
+    assert_eq!(scales(&[2]), [Some(0.5)]);
+    assert_eq!(scales(&[2, 1]), [Some(0.5), None]);
 }
 
 /// An 8 x 8 raster `x0` degrees east with dataset items, and a band `elev` in `m` with `band_items`.
@@ -957,7 +966,7 @@ fn multi_turn_sum_planning_keeps_bounded_strips() {
 fn clipped_sum_footprints_keep_fractional_column_areas() {
     let q = [(0.1, 0.2), (3.8, 0.6), (3.3, 4.7), (0.6, 4.1)];
     for clip in [(0.0, 2.25), (1.75, 4.0)] {
-        let footprint = SumFootprint::new_clipped(q, 4, 5, clip).unwrap();
+        let footprint = SumFootprint::new_clipped(q, 4, 5, clip, AREA_TOLERANCE).unwrap();
         let mut areas = Vec::new();
         footprint.shares(footprint.rows, &mut areas);
         // Independently clip the polygon at each vertical boundary, then use the
@@ -1971,7 +1980,7 @@ fn angular_pole_polygon_shares_match_independent_clipping() {
             reference = clipped;
         }
         for q in [q, std::array::from_fn(|i| q[7 - i])] {
-            let footprint = SumFootprint::new_angular_clipped(q, 5, 5, clip).unwrap();
+            let footprint = SumFootprint::new_angular_clipped(q, 5, 5, clip, AREA_TOLERANCE).unwrap();
             let mut shares = Vec::new();
             footprint.shares(footprint.rows, &mut shares);
             let mut index = 0;
@@ -2247,6 +2256,102 @@ fn area_methods_leave_output_pixels_beside_the_source_alone() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `sum` leaves an output pixel alone when its footprint passes the edge of a valid source pixel
+/// by rounding only, as the other area methods do: 0.37 m output pixels that reach 1e-13 m into
+/// each side of a block of valid pixels, from 4 m to 8 m both ways, amid nodata.
+#[test]
+fn sum_ignores_a_sliver_of_rounding_past_a_source_edge() {
+    let inside = |i: usize| (4..8).contains(&i);
+    let ds = raster(12, 12, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], 32610, |c, r| if inside(c) && inside(r) { 90.0 } else { -1.0 });
+    let (size, sliver) = (0.37, 1e-13);
+    let (before, after) = (4.0 - size + sliver, 8.0 - sliver);
+    for (resampling, value) in [(Resampling::Sum, 90.0 * size * size), (Resampling::Average, 90.0)] {
+        for (x, y, want) in [(before, 5.1, -1.0), (after, 5.1, -1.0), (5.1, before, -1.0), (5.1, after, -1.0), (5.1, 5.1, value)] {
+            let o = WarpOptions {
+                dst_transform: Some([x, size, 0.0, -y, 0.0, -size]),
+                size: Some((1, 1)),
+                resampling,
+                src_nodata: Nodata::Values(vec![-1.0]),
+                dst_nodata: Nodata::Values(vec![-1.0]),
+                output_type: Some(DataType::F64),
+                error_threshold: 0.0,
+                ..Default::default()
+            };
+            let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec()[0];
+            assert!((got - want).abs() < 1e-9, "{resampling:?} at ({x}, {y}): {got}, not {want}");
+        }
+    }
+}
+
+/// A `sum` over a footprint too thin to tell from rounding keeps what it holds: 128 source pixels
+/// long and 2^-36 high, inside one row of ones, it sums to its area, north-up and slightly
+/// turned (its height at 2^-30 there, for the turn to stay in the row).
+#[test]
+fn a_sum_over_a_long_thin_output_pixel_is_its_area() {
+    let ds = raster(128, 2, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], 32610, |_, _| 1.0);
+    for (height, turn) in [(2f64.powi(-36), 0.0), (2f64.powi(-30), 1e-3)] {
+        let o = WarpOptions {
+            dst_transform: Some([0.0, 128.0, 0.0, -0.25, turn, -height]),
+            size: Some((1, 1)),
+            resampling: Resampling::Sum,
+            dst_nodata: Nodata::Values(vec![-1.0]),
+            output_type: Some(DataType::F64),
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec()[0];
+        let area = 128.0 * height;
+        assert!((got / area - 1.0).abs() < 1e-3, "height {height}, turn {turn}: {got}, not {area}");
+    }
+}
+
+/// An output grid 7 times finer than the source, its lines on the source's, fills exactly the
+/// valid source pixels, by every area method: with 0.1 m pixels at UTM coordinates, rounding
+/// moves the output pixels' edges by more than 1e-10 of a source pixel, onto the pixels beside
+/// them, as GDAL 3.13.3 fills them. The grids are north-up and turned by 33 degrees. `sum`
+/// keeps the total, short of what rounding puts in the pixels beside the valid ones.
+#[test]
+fn area_methods_ignore_the_rounding_of_fine_pixels_at_large_coordinates() {
+    let (n, k) = (12, 7);
+    let valid = |c: usize, r: usize| (3..8).contains(&c) && (4..9).contains(&r);
+    let (sin, cos) = 33f64.to_radians().sin_cos();
+    for (a, b) in [(0.1, 0.0), (0.1 * cos, 0.1 * sin)] {
+        let gt = [500000.1, a, b, 4100000.3, b, -a];
+        let mut ds = raster(n, n, gt, 32610, |c, r| if valid(c, r) { 90.0 } else { -1.0 });
+        ds.set_geo_transform(gt);
+        let fine = f64::from(k as u32);
+        for resampling in [
+            Resampling::Sum,
+            Resampling::Average,
+            Resampling::Rms,
+            Resampling::Mode,
+            Resampling::Min,
+            Resampling::Max,
+            Resampling::Med,
+            Resampling::Q1,
+            Resampling::Q3,
+        ] {
+            let o = WarpOptions {
+                dst_transform: Some([gt[0], a / fine, b / fine, gt[3], b / fine, -a / fine]),
+                size: Some((n * k, n * k)),
+                resampling,
+                src_nodata: Nodata::Values(vec![-1.0]),
+                dst_nodata: Nodata::Values(vec![-1.0]),
+                output_type: Some(DataType::F64),
+                error_threshold: 0.0,
+                ..Default::default()
+            };
+            let got = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec();
+            let wrong = (0..n * k * n * k).filter(|i| (got[*i] != -1.0) != valid(i % (n * k) / k, i / (n * k) / k)).count();
+            assert_eq!(wrong, 0, "{resampling:?}, pixel vector ({a}, {b})");
+            if resampling == Resampling::Sum {
+                let total: f64 = got.iter().filter(|v| **v != -1.0).sum();
+                assert!((total / (25.0 * 90.0) - 1.0).abs() < 1e-8, "total {total}");
+            }
+        }
+    }
 }
 
 /// An output pixel with a corner that cannot be transformed is left alone by every area
@@ -5454,7 +5559,7 @@ fn windows_without_invalid_pixels_sample_as_masked_ones() {
         let hole = |i: usize| holes && i % w < 20 && i > n / 2 && i.is_multiple_of(4);
         let mut pixels: Vec<u8> = (0..n).map(|i| if hole(i) && i.is_multiple_of(8) { 0 } else { ((i * 37) % 251 + 1) as u8 }).collect();
         pixels.extend((0..n).map(|i| if hole(i) { 0 } else { ((i * 91) % 251 + 1) as u8 }));
-        output_dataset(grid, RasterData::U8(pixels), 2, None, &srs).unwrap()
+        crate::ops::build_affine_raster_data(grid, RasterData::U8(pixels), 2, None, &srs).unwrap()
     };
     let (pair_clean, pair_hole) = (band_pair(false), band_pair(true));
     let cutline = Cutline {
@@ -5635,6 +5740,281 @@ fn short_edges_imply_scales_above_half() {
     assert!(short > 40_000 && long > 40_000, "{short} short, {long} long");
 }
 
+/// The 64-bit FNV-1a hash of a file's values, as little-endian bytes.
+fn values_hash(path: &str) -> u64 {
+    let ds = crate::open_raster(path).unwrap();
+    let bytes: Vec<u8> = match &ds.raster.data {
+        RasterData::I16(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::F32(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::I64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::U64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        other => panic!("values of type {:?}", other.data_type()),
+    };
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The kernel scales of the chunks of a MODIS sinusoidal tile warped to longitudes and latitudes, as
+/// GDAL 3.13.4 prints them (`CPL_DEBUG=WARP`, `gdalwarp -r bilinear`, `-wm 20` and `-wm 2000`):
+/// chunks of the same size have the same scales wherever they are.
+#[test]
+fn chunk_scales_do_not_depend_on_where_the_chunk_is() {
+    let src_srs = SpatialRef::parse("+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+    let dst_srs = SpatialRef::from_epsg(4326).unwrap();
+    let src_gt = [-8895604.157333, 231.65635826374987, 0.0, 4447802.078667, 0.0, -231.65635826395834];
+    let dst_gt = [-104.43258313171073, 0.0037763178290107597, 0.0, 39.99999999641088, 0.0, -0.0037763178290107597];
+    let bilinear = Resampling::Bilinear;
+    let rw = RegionWarp::new((4800, 4800), src_gt, &src_srs, &dst_srs, dst_gt, bilinear, 0.125, DataType::I16, vec![Some(-28672.0)], None)
+        .unwrap();
+    let mut ctx = rw.context();
+    (ctx.kernel_version, ctx.grid_invariant) = (KernelVersion::Gdal313, false);
+    for ((dx, dy, dw, dh), expected) in [
+        ((0, 0, 3125, 2648), (0.675550, 0.393430)),
+        ((3125, 0, 3125, 2648), (0.675550, 0.393430)),
+        ((0, 0, 97, 82), (0.718532, 0.359199)),
+        ((781, 0, 781, 1324), (0.695957, 0.372406)),
+        ((1562, 0, 781, 1324), (0.695957, 0.372406)),
+        ((195, 0, 195, 331), (0.713707, 0.361624)),
+        ((4687, 993, 195, 331), (0.713707, 0.361624)),
+    ] {
+        let (x, y) = ctx.scales(&Chunk { dx, dy, dw, dh, sx: 0, sy: 0, sw: 4800, sh: 4800, raw_w: 4800.0, raw_h: 4800.0 });
+        let close = (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6;
+        assert!(close, "{:?}: {x}, {y}, not {expected:?}", (dx, dy, dw, dh));
+    }
+}
+
+/// The chunk-dependent sampling of a sinusoidal tile that is reduced more than twofold along y
+/// has GDAL's values, at two memory limits that cut it into 9 and into 3 chunks. Reference: hashes
+/// of `gdalwarp -t_srs EPSG:4326 -r bilinear` 3.13.4's output with `-wm 100000` and `-wm 2000`.
+#[test]
+fn chunks_have_gdals_kernels_at_any_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let srs = SpatialRef::parse("+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs").unwrap();
+    let values = (0..300 * 300).map(|i| ((i % 300 * 37 + i / 300 * 91) % 251) as f64 * 100.0).collect();
+    let cfg = RasterConfig { cols: 300, rows: 300, bands: 1, nodata: -28672.0, data_type: DataType::I16, ..Default::default() };
+    let mut source = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+    source.raster.crs = srs.to_crs_info();
+    source.set_geo_transform([-8895604.157333, 231.65635826374987 * 16.0, 0.0, 4447802.078667, 0.0, -231.65635826395834 * 16.0]);
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    for (memory_limit, expected) in [(1e5, 0x83c0_676d_62bb_966c), (2000.0 * 1048576.0, 0x1d6a_d840_52a1_3911)] {
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            resampling: Resampling::Bilinear,
+            kernel_version: KernelVersion::Gdal313,
+            grid_invariant: false,
+            memory_limit,
+            ..Default::default()
+        };
+        warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+        assert_eq!(values_hash(&path("out.tif")), expected, "memory limit {memory_limit}");
+    }
+}
+
+/// Warping a file to one of the same type, without a detour through `f64`, writes the values
+/// terrio did when it took that detour, with and without nodata, at two resolutions: with four-tap
+/// kernels and with wider ones, on slanted grids without a projection, whose sines and cosines end in
+/// other bits on other processors. The hashes are of the output then.
+#[test]
+fn a_file_warped_in_its_own_type_has_the_same_values() {
+    use DataType::{F32, I16};
+    use Resampling::{Bilinear, Cubic, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    for (data_type, holes, resampling, coarse, expected) in [
+        (I16, false, Nearest, false, 0xb43422ddfd2f5cfc),
+        (I16, false, Nearest, true, 0xe093517cf90c3322),
+        (I16, false, Bilinear, false, 0xc6d3debfe183ded5),
+        (I16, false, Bilinear, true, 0xc382ce56ff882977),
+        (I16, false, Cubic, false, 0x1e9d6f5a0307bc94),
+        (I16, false, Cubic, true, 0xefef3baef6a603de),
+        (I16, true, Nearest, false, 0xdae2a65d28254b81),
+        (I16, true, Nearest, true, 0x0399bbad528cd86a),
+        (I16, true, Bilinear, false, 0x10c19d4fe8859c4f),
+        (I16, true, Bilinear, true, 0xf2b366f7c8960474),
+        (I16, true, Cubic, false, 0x10c19d4fe8859c4f),
+        (I16, true, Cubic, true, 0xc0ac2b1f47c7ae34),
+        (F32, false, Nearest, false, 0x6d3e49730269c3df),
+        (F32, false, Nearest, true, 0x43d34463c41cdb6d),
+        (F32, false, Bilinear, false, 0x19103d94102f5f09),
+        (F32, false, Bilinear, true, 0x8cb092cac3d93cc0),
+        (F32, false, Cubic, false, 0x4d677365228145e5),
+        (F32, false, Cubic, true, 0xec571009b577bdb9),
+        (F32, true, Nearest, false, 0x86f72f1fd7d10134),
+        (F32, true, Nearest, true, 0x4bc8a14005994d32),
+        (F32, true, Bilinear, false, 0x1593bf540ca5077f),
+        (F32, true, Bilinear, true, 0xb0d7c701a80acc0e),
+        (F32, true, Cubic, false, 0x1593bf540ca5077f),
+        (F32, true, Cubic, true, 0x553f57350afc9339),
+    ] {
+        let (cols, rows) = (240, 200);
+        let values = (0..rows * cols).map(|i| {
+            let (c, r) = (i % cols, i / cols);
+            if holes && (c * 5 + r * 3) % 7 == 0 { -32000.0 } else { ((c * 37 + r * 91) % 251) as f64 * 100.0 - 4000.0 }
+        });
+        let cfg = RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            nodata: -32000.0,
+            data_type,
+            crs: crate::raster::CrsInfo::from_epsg(32631),
+            ..Default::default()
+        };
+        let mut source = RasterDataset::new(Raster::from_data(cfg, values.collect()).unwrap(), holes);
+        source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+        crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+        let (dst_transform, size) = if coarse {
+            ([500_100.5, 88.5, 9.25, 4_649_700.25, 7.5, -91.0], (76, 62))
+        } else {
+            ([500_100.5, 28.5, 3.25, 4_649_300.25, 2.75, -29.5], (230, 180))
+        };
+        let options = WarpOptions {
+            dst_transform: Some(dst_transform),
+            size: Some(size),
+            resampling,
+            kernel_version: KernelVersion::Gdal313,
+            ..Default::default()
+        };
+        warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+        assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} coarse: {coarse}");
+    }
+}
+
+/// The same for 64-bit integers, some past the ones `f64` holds exactly, on a slanted affine grid
+/// without a projection so hashes do not depend on platform trig rounding. Their values still pass
+/// through `f64` (see `Sink::keeps_source_values`): the hashes hold what it rounds them to.
+#[test]
+fn a_file_of_64_bit_integers_has_the_same_values() {
+    use DataType::{I64, U64};
+    use Resampling::{Bilinear, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut got = Vec::new();
+    for data_type in [I64, U64] {
+        for holes in [false, true] {
+            let (cols, rows) = (240i64, 200);
+            let value = |i: i64| {
+                let (c, r) = (i % cols, i / cols);
+                let below = if data_type == I64 { 125 } else { 0 };
+                if holes && (c * 5 + r * 3) % 7 == 0 { 99 } else { ((c * 37 + r * 91) % 251 - below) * (1 << 47) + c * 1001 + r }
+            };
+            let cells = 0..cols * rows;
+            let data = match data_type {
+                I64 => RasterData::I64(cells.map(value).collect()),
+                _ => RasterData::U64(cells.map(|i| value(i) as u64).collect()),
+            };
+            let cfg = RasterConfig {
+                cols: cols as usize,
+                rows: rows as usize,
+                bands: 1,
+                nodata: 99.0,
+                data_type,
+                crs: crate::raster::CrsInfo::from_epsg(32631),
+                ..Default::default()
+            };
+            let mut raster = Raster::from_data(cfg, vec![0.0; (cols * rows) as usize]).unwrap();
+            raster.data = data;
+            let mut source = RasterDataset::new(raster, holes);
+            source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+            crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+            for resampling in [Nearest, Bilinear] {
+                let options = WarpOptions {
+                    dst_transform: Some([500_007.5, 37.5, 3.75, 4_649_992.5, -3.75, -37.5]),
+                    size: Some((192, 160)),
+                    resampling,
+                    kernel_version: KernelVersion::Gdal313,
+                    ..Default::default()
+                };
+                warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+                got.push((data_type, holes, resampling, values_hash(&path("out.tif"))));
+            }
+        }
+    }
+    let expected = [
+        (I64, false, Nearest, 0x589082de7fd23576),
+        (I64, false, Bilinear, 0xe60a281480e3facb),
+        (I64, true, Nearest, 0xb296118ed978f03b),
+        (I64, true, Bilinear, 0x237309809f75fd52),
+        (U64, false, Nearest, 0xe1c2af79fb4c2a3d),
+        (U64, false, Bilinear, 0xcf803b774892cd8b),
+        (U64, true, Nearest, 0xdcab49fc7693207d),
+        (U64, true, Bilinear, 0xeb883eef4e987ef6),
+    ];
+    assert_eq!(got, expected);
+}
+
+/// Regression test: a cubic sample whose sum is on the edge between two integers keeps the order its
+/// taps are added in, whichever type the chunk is warped in: in another order it rounds to 89.
+#[test]
+fn a_file_warped_in_its_own_type_adds_cubic_taps_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let values = (0..16).map(|i| f64::from(85 - 2 * (i % 4) + 3 * (i / 4))).collect();
+    let mut source = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+    source.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    let options = WarpOptions {
+        dst_transform: Some([1.1, 1.0, 0.0, 2.1, 0.0, -1.0]),
+        size: Some((1, 1)),
+        resampling: Resampling::Cubic,
+        ..Default::default()
+    };
+    warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+    let RasterData::U8(got) = crate::open_raster(&path("out.tif")).unwrap().raster.data else { panic!("U8") };
+    assert_eq!(got, [88]);
+}
+
+/// The kernel scales of a row are, bit for bit, those of each of its pixels: footprints that are
+/// upright, slanted, empty, near two source pixels, across a turn of longitude and not transformed.
+#[test]
+fn scales_of_a_row_are_those_of_its_pixels() {
+    let srs = SpatialRef::from_epsg(32633).unwrap();
+    let gt = [600000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut read, mut unit) = (0, 0);
+    for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average] {
+        let rw = RegionWarp::new((500, 400), gt, &srs, &srs, gt, resampling, 0.125, DataType::U16, vec![Some(0.0)], Some(0.0)).unwrap();
+        let mut ctx = rw.context();
+        ctx.kernel_version = KernelVersion::Gdal313;
+        for row in 0..400 {
+            let width = 1 + (random() * 60.0) as usize;
+            // The step from a corner to the next, and to the one below, with some noise.
+            let (step, slant, down, noise) = (random() * 3.0, random() - 0.3, random() * 3.0, [0.0, 0.02, 1.0][row % 3]);
+            let mut corners = |below: f64| {
+                let x = (0..=width).map(|i| i as f64 * step + below * 0.2 + random() * noise).collect();
+                let y = (0..=width).map(|i| i as f64 * step * slant * 0.6 + below * down + random() * noise).collect();
+                (x, y, (0..=width).map(|_| random() > 0.02).collect())
+            };
+            let ((x, y, ok), (bx, by, bok)) = (corners(0.0), corners(1.0));
+            let (mut top, bottom) = (CornerRow { x, y, ok }, CornerRow { x: bx, y: by, ok: bok });
+            if row % 5 == 0 {
+                top.x[width / 2] += 360.0;
+            }
+            for turn in [None, Some(360.0)] {
+                let found = ctx.square_scales_between(turn, 3, 5, width, &top, &bottom, None);
+                for (i, &scale) in found.iter().enumerate() {
+                    let expected = if top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1] {
+                        let p = [(&top, i), (&top, i + 1), (&bottom, i), (&bottom, i + 1)].map(|(row, i)| (row.x[i], row.y[i]));
+                        ctx.footprint_scales(turn, p, Some((3.0 + i as f64 + 0.5, 5.5)))
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    assert_eq!(scale, expected, "{resampling:?} row {row} pixel {i} {turn:?}");
+                    if scale == (1.0, 1.0) { unit += 1 } else { read += 1 }
+                }
+            }
+        }
+    }
+    assert!(read > 20_000 && unit > 5_000, "{read} scales, {unit} of 1");
+}
+
 /// A grid-invariant row whose pixels all take scales (1, 1), or all take the four-tap kernel,
 /// samples with one kernel at scales (1, 1), giving bit for bit the values of a kernel for
 /// each pixel, for bilinear and cubic under both kernel rules and three output types. The
@@ -5668,7 +6048,8 @@ fn unit_scale_rows_sample_as_per_pixel_kernels() {
             }
         }));
         let grid = Grid { width: 97, height: 83, geo_transform: [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0] };
-        let mut ds = output_dataset(grid, RasterData::U8(pixels), 2, None, &SpatialRef::from_epsg(32631).unwrap()).unwrap();
+        let mut ds =
+            crate::ops::build_affine_raster_data(grid, RasterData::U8(pixels), 2, None, &SpatialRef::from_epsg(32631).unwrap()).unwrap();
         ds.band_metadata =
             ["Gray", "Alpha"].iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
         ds
@@ -6439,11 +6820,23 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
 
     let mut data_1 = plane(10.0);
     data_1.extend(plane(20.0));
-    let mut ds_1 = output_dataset(grid, RasterData::F32(data_1), 2, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+    let mut ds_1 =
+        crate::ops::build_affine_raster_data(grid, RasterData::F32(data_1), 2, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_1.complex = true;
-    ds_1.band_metadata = vec![crate::BandMetadata { description: Some("phase_a".into()), unit: Some("rad".into()), ..Default::default() }];
+    ds_1.band_metadata = vec![crate::BandMetadata {
+        description: Some("phase_a".into()),
+        unit: Some("rad".into()),
+        scale: Some(2.0),
+        offset: Some(3.0),
+        ..Default::default()
+    }];
     let p1 = dir.path().join("complex1.tif");
     crate::write_raster_dataset(&ds_1, p1.to_str().unwrap(), &Default::default()).unwrap();
+
+    let scales = |ds: &RasterDataset| -> Vec<(Option<f64>, Option<f64>)> {
+        assert!(ds.band_metadata.iter().skip(ds.band_count()).all(|m| m.scale.is_none() && m.offset.is_none()));
+        (0..ds.band_count()).map(|b| ds.band_metadata.get(b).map_or((None, None), |m| (m.scale, m.offset))).collect()
+    };
 
     let opts = WarpOptions { size: Some((4, 4)), ..Default::default() };
     let mut l1 = crate::open_raster_lazy(p1.to_str().unwrap()).unwrap();
@@ -6452,51 +6845,89 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     assert_eq!(full.band_count(), 1);
     assert_eq!(full.raster.bands, 2);
     assert_eq!(full.band_metadata[0].description.as_deref(), Some("phase_a"));
+    assert_eq!(scales(&full), vec![(Some(2.0), Some(3.0))]);
 
     let single = warp_lazy_bands_working(&mut l1, &[1], &opts, None, false, None, None).unwrap();
     assert!(!single.complex);
     assert_eq!(single.band_count(), 1);
     assert_eq!(single.raster.bands, 1);
     assert!(single.band_metadata.is_empty() || single.band_metadata[0].description.is_none());
+    assert_eq!(scales(&single), vec![(None, None)]);
 
     let retyped = warp_lazy_bands_working(&mut l1, &[1, 2], &opts, Some(DataType::U8), false, None, None).unwrap();
     assert!(!retyped.complex);
     assert_eq!(retyped.band_count(), 2);
     assert!(retyped.band_metadata.is_empty() || retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&retyped), vec![(None, None); 2]);
 
     let out_u8_opts = WarpOptions { size: Some((4, 4)), output_type: Some(DataType::U8), ..Default::default() };
     let out_retyped = warp_lazy_bands_working(&mut l1, &[1, 2], &out_u8_opts, Some(DataType::F32), false, None, None).unwrap();
     assert!(!out_retyped.complex);
     assert_eq!(out_retyped.band_count(), 2);
     assert!(out_retyped.band_metadata.is_empty() || out_retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&out_retyped), vec![(None, None); 2]);
 
     let whole_retyped = warp_lazy(&mut l1, &out_u8_opts).unwrap();
     assert!(!whole_retyped.complex);
     assert_eq!(whole_retyped.band_count(), 2);
     assert!(whole_retyped.band_metadata.is_empty() || whole_retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&whole_retyped), vec![(None, None); 2]);
 
     let mut data_2 = plane(10.0);
     data_2.extend(plane(20.0));
     data_2.extend(plane(30.0));
     data_2.extend(plane(40.0));
-    let mut ds_2 = output_dataset(grid, RasterData::F32(data_2), 4, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+    let mut ds_2 =
+        crate::ops::build_affine_raster_data(grid, RasterData::F32(data_2), 4, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_2.complex = true;
     ds_2.band_metadata = vec![
-        crate::BandMetadata { description: Some("phase_a".into()), unit: Some("rad".into()), ..Default::default() },
-        crate::BandMetadata { description: Some("phase_b".into()), unit: Some("rad".into()), ..Default::default() },
+        crate::BandMetadata {
+            description: Some("phase_a".into()),
+            unit: Some("rad".into()),
+            scale: Some(2.0),
+            offset: Some(3.0),
+            ..Default::default()
+        },
+        crate::BandMetadata {
+            description: Some("phase_b".into()),
+            unit: Some("rad".into()),
+            scale: Some(4.0),
+            offset: Some(5.0),
+            ..Default::default()
+        },
     ];
     let p2 = dir.path().join("complex2.tif");
     crate::write_raster_dataset(&ds_2, p2.to_str().unwrap(), &Default::default()).unwrap();
 
     let mut l2 = crate::open_raster_lazy(p2.to_str().unwrap()).unwrap();
+    let whole_2 = warp_lazy(&mut l2, &opts).unwrap();
+    assert!(whole_2.complex);
+    assert_eq!(whole_2.band_count(), 2);
+    assert_eq!(scales(&whole_2), vec![(Some(2.0), Some(3.0)), (Some(4.0), Some(5.0))]);
+
+    let second = warp_lazy_bands_working(&mut l2, &[3, 4], &opts, None, false, None, None).unwrap();
+    assert!(second.complex);
+    assert_eq!(second.band_count(), 1);
+    assert_eq!(second.band_metadata.len(), 1);
+    assert_eq!(scales(&second), vec![(Some(4.0), Some(5.0))]);
+
+    let duplicated = warp_lazy_bands_working(&mut l2, &[1, 2, 1, 2], &opts, None, false, None, None).unwrap();
+    assert!(duplicated.complex);
+    assert_eq!(duplicated.band_count(), 2);
+    assert_eq!(scales(&duplicated), vec![(Some(2.0), Some(3.0)), (Some(2.0), Some(3.0))]);
+
     let swapped = warp_lazy_bands_working(&mut l2, &[3, 4, 1, 2], &opts, None, false, None, None).unwrap();
     assert!(swapped.complex);
     assert_eq!(swapped.band_count(), 2);
-    // Equal-count selections inherit band descriptions by output index (GDAL 3.13.3 `-srcband`).
+    assert_eq!(swapped.band_metadata.len(), 2);
+    // Equal-count selections inherit band descriptions by output index (GDAL 3.13.3 `-srcband`),
+    // while scale and offset follow the selected complex band.
     assert_eq!(swapped.band_metadata[0].description.as_deref(), Some("phase_a"));
     assert_eq!(swapped.band_metadata[1].description.as_deref(), Some("phase_b"));
+    assert_eq!(scales(&swapped), vec![(Some(4.0), Some(5.0)), (Some(2.0), Some(3.0))]);
     let split = warp_lazy_bands_working(&mut l2, &[1, 3], &opts, None, false, None, None).unwrap();
     assert!(!split.complex);
     assert_eq!(split.band_count(), 2);
     assert!(split.band_metadata.is_empty() || split.band_metadata[0].description.is_none());
+    assert_eq!(scales(&split), vec![(None, None); 2]);
 }
