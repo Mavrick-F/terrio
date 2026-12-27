@@ -392,17 +392,8 @@ def modis_cases(d, out, threads):
         ),
         (
             g,
-            # This tile, slanted in EPSG:4326, is reduced more than twofold along y, where GDAL gives
-            # all pixels of a chunk one kernel.
-            f"Warp to EPSG:4326, bilinear, chunks as gdalwarp -wm {WARP_MEMORY}: MYD09Q1 red (4800²)",
-            [*terrio_warp(t), red, o("k.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear", "--grid-invariant", "false"],
-            [*warp(threads), "-wm", str(WARP_MEMORY), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("k.tif")],
-        ),
-        (
-            g,
             # terrio's default gives each pixel a kernel of its own, whatever the memory: other values,
-            # so no ratio. They differ from GDAL's about as much as GDAL's differ between two memory
-            # settings (docs/benchmarks.md).
+            # so no ratio (docs/benchmarks.md).
             "Warp to EPSG:4326, bilinear, terrio's default (a kernel per pixel, not per chunk): MYD09Q1 red (4800²)",
             [*terrio_warp(t), red, o("p.tif"), "--t-srs", "EPSG:4326", "-r", "bilinear"],
             [*warp(threads), "-wm", str(WARP_MEMORY), "-t_srs", "EPSG:4326", "-r", "bilinear", red, o("p.tif")],

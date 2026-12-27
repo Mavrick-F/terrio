@@ -248,19 +248,9 @@ are recorded separately.
 `--modis DIR` times the HDF4 driver on MODIS land products (one granule each of MOD13A1 and MYD09Q1, two
 of MYD11A2), downloaded from NASA; it needs `libgdal-hdf4`. A subsampled GeoTIFF or window
 that lacks GDAL's band unit passes with a note, since GDAL drops the unit there. Its bilinear warp
-of a 4800 x 4800 tile is timed twice: with `--grid-invariant false`, which has to have gdalwarp's
-values at the same memory for a chunk (`-wm 64`), and with terrio's default, which is reported as
-differing, without a ratio. The tile is slanted in EPSG:4326 and reduced more than twofold along y,
-where GDAL sizes the kernel by the chunk and terrio's default by the pixel, so that its result does
-not depend on the memory. It differs from GDAL's about as much as GDAL's differs from itself
-between two memory settings (8.58 million valid pixels of MYD09Q1.A2013145.h10v05, reflectance
-times 10,000, GDAL 3.13.4):
-
-| Pair | Pixels that differ | Largest | Mean |
-| --- | ---: | ---: | ---: |
-| terrio's default, `gdalwarp -wm 20` | 7.42 million | 653 | 11.9 |
-| terrio's default, `gdalwarp -wm 2000` | 7.06 million | 461 | 6.8 |
-| `gdalwarp -wm 20`, `gdalwarp -wm 2000` | 7.47 million | 456 | 7.9 |
+of a 4800 x 4800 tile is reported as differing, without a ratio: the tile is slanted in EPSG:4326 and
+reduced more than twofold along y, where GDAL sizes the kernel by the chunk and terrio's default by
+the pixel, so that its result does not depend on the memory.
 
 The regression tests cover wrong-but-successful commands, independent tuning, alternating order,
 fresh outputs, inherited CPU affinity, noisy measurements, pixel/mask/metadata differences,
